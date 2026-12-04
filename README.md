@@ -19,8 +19,60 @@ original no es 16:9. Esto es lo que espera la cabecera del canal.
 4. **Descargar**: escribe el *nombre del pack* (ej. `MUSICA DICIEMBRE 3`), elige la carpeta base
    (por defecto `D:\MUSICA`) y pulsa Descargar. Los archivos quedan en `D:\MUSICA\<pack>\Artista - Canción.mp4`.
 
-Opciones: **Solo audio MP3** (con título y artista en las etiquetas) y **Volver a descargar
-aunque ya exista**.
+Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
+aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
+
+## Registro de canciones (versión 1.1)
+
+El programa lleva la cuenta de todo lo descargado y montado. Tiene tres pestañas:
+**Descargar**, **Registro** y **Estadísticas**.
+
+### Primer uso: pasar el Excel al programa
+
+1. Pestaña **Registro → Importar Excel…** y elige el control (por ejemplo
+   `Control_Canciones_RadioTV_RetoMensual-v4.xlsx`).
+2. El programa encuentra solo la hoja y las columnas (título, artista, género, estado, fechas).
+   Si algo quedó mal, cámbialo en los desplegables y mira la vista previa.
+3. **Importar**. Conserva el ID de cada canción del Excel y toma la meta mensual.
+
+Se puede importar el mismo Excel varias veces: lo que ya está no se duplica.
+Antes de cada importación se guarda una copia de seguridad del registro.
+
+### Estados
+
+`Pendiente` (por descargar) · `En Proceso` · `Descargada` (lista para montar) ·
+`Montada` (ya subida al canal) · `Retirada` · `Descartada`.
+Se pueden agregar más en **Listas y meta…**.
+
+- Al descargar con el programa, cada canción queda sola como **Descargada**, con el pack,
+  el archivo y el video de YouTube que se usó.
+- Al pasarla a **Montada**, la fecha de montaje se pone sola (la de ese día).
+- Cada cambio queda en el **historial** de la canción (doble clic para verlo).
+
+### Pestaña Registro
+
+- Filtros por texto, estado, género, pack y mes de registro.
+- Selecciona varias filas (Ctrl/Shift + clic, Ctrl+A) y usa **Cambiar estado** o **Cambiar género**
+  para cambiarlas todas a la vez. También con clic derecho.
+- **Solo posibles repetidas**: muestra canciones que parecen la misma (ignora tildes, mayúsculas,
+  el orden artista/título y adornos como «(Video Oficial)»).
+- **Más ▾**: intercambiar artista ↔ título (cuando quedaron al revés), limpiar textos y eliminar.
+- **Exportar a Excel…**: guarda lo que se ve en la tabla, con una hoja **Resumen** (conteos por
+  estado, género y mes, artistas, packs y gráficos) y la hoja **Inventario** con las mismas
+  columnas del control original, con listas desplegables de estado y género.
+
+### Pestaña Estadísticas
+
+Elige el período (todo, últimos 7 o 30 días, o un mes) y, si quieres, un género o un estado.
+Muestra cuántas se registraron y montaron, el avance de la **meta del mes** (por fecha de
+montaje), canciones agregadas por día o por mes, por género, artistas con más canciones
+(las colaboraciones cuentan para el artista principal) y por estado o por pack.
+
+### En la pestaña Descargar
+
+La columna **En el registro** avisa si una canción de la lista ya está registrada.
+Al pulsar Descargar, si hay canciones ya montadas o descargadas, el programa pregunta si se
+bajan igual o se saltan.
 
 ## Qué mejora frente al `.bat`
 
@@ -44,7 +96,12 @@ Al abrir por primera vez, si faltan herramientas el programa lo avisa y las inst
 - **Deno**: desde noviembre de 2025 yt-dlp lo necesita para que YouTube le entregue todos los formatos.
 
 Se guardan en `%APPDATA%\UrestvDescargas\bin`. Allí también quedan la configuración,
-`biblioteca.json` (lo ya descargado) y la carpeta `reportes`.
+`biblioteca.json` (lo ya descargado), **`registro.db`** (el registro de canciones), la carpeta
+`copias_registro` (copias de seguridad automáticas, las 20 más recientes) y la carpeta `reportes`.
+
+`registro.db` es una base de datos SQLite: un solo archivo, sin servidor. Para llevar el registro
+a otro PC basta con copiar ese archivo. Ojo: no conviene abrirlo desde dos PCs al mismo tiempo
+(por ejemplo en una carpeta compartida).
 
 ## Generar el .exe
 
@@ -54,7 +111,8 @@ Hace falta compilarlo en Windows (no se puede desde Linux/Mac). Dos caminos:
 - **Con GitHub**: sube esta carpeta a un repositorio, ve a *Actions → Compilar para Windows → Run workflow*
   y descarga el `.exe` desde *Artifacts* (ver `.github/workflows/build-windows.yml`).
 
-También se puede ejecutar sin compilar: `py urestv_descargas.py` (solo usa la librería estándar de Python).
+También se puede ejecutar sin compilar: `py urestv_descargas.py`. Solo necesita la librería
+estándar de Python más **openpyxl** (para leer y escribir Excel): `py -m pip install openpyxl`.
 
 Windows puede mostrar el aviso de "editor desconocido" (SmartScreen) la primera vez, porque el
 `.exe` no está firmado digitalmente: *Más información → Ejecutar de todas formas*.
@@ -62,7 +120,9 @@ Windows puede mostrar el aviso de "editor desconocido" (SmartScreen) la primera 
 ## Estructura
 
 - `urestv_core.py` — lógica sin ventanas: lista, búsqueda, puntaje de candidatos, descarga, conversión, biblioteca.
-- `urestv_descargas.py` — la ventana (tkinter).
+- `urestv_registro.py` — el registro: base de datos, importar/exportar Excel, estadísticas.
+- `urestv_registro_ui.py` — pestañas Registro y Estadísticas.
+- `urestv_descargas.py` — la ventana principal (tkinter).
 - `lista_ejemplo.txt` — la lista de DICIEMBRE 3 para probar.
 
 El formato del canal está al inicio de `urestv_core.py` (`FFMPEG_VIDEO_ARGS`, `VIDEO_W`, `VIDEO_H`).

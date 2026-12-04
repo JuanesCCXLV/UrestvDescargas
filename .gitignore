@@ -3,3 +3,9 @@ __pycache__/
 build/
 dist/
 *.spec
+
+# datos locales del programa (no subir)
+*.db
+*.db-wal
+*.db-shm
+copias_registro/

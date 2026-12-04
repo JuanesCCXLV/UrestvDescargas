@@ -23,8 +23,8 @@ if not defined PY (
 if errorlevel 1 ( echo [ERROR] No pude crear el entorno. & pause & exit /b 1 )
 call .venv_build\Scripts\activate.bat
 
-python -m pip install --upgrade pip pyinstaller
-if errorlevel 1 ( echo [ERROR] No pude instalar PyInstaller. Revisa internet. & pause & exit /b 1 )
+python -m pip install --upgrade pip pyinstaller openpyxl
+if errorlevel 1 ( echo [ERROR] No pude instalar PyInstaller u openpyxl. Revisa internet. & pause & exit /b 1 )
 
 pyinstaller --noconfirm --clean --onefile --windowed --name "Urestv Descargas" urestv_descargas.py
 if errorlevel 1 ( echo [ERROR] Fallo la compilacion. & pause & exit /b 1 )

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.0"
+APP_VERSION = "1.1"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 

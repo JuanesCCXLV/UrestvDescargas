@@ -4,6 +4,9 @@ Urestv Descargas - programa de escritorio para armar los packs de música del ca
 
 Flujo:  1) pegas/abres la lista  ->  2) "Buscar videos"  ->  3) revisas lo marcado con ⚠
         ->  4) "Descargar"  ->  los videos quedan en 1920x1080 listos para la cabecera.
+
+Pestañas "Registro" y "Estadísticas": llevan la cuenta de todo lo descargado/montado
+(base de datos registro.db), con importar/exportar Excel. Ver urestv_registro*.py.
 """
 from __future__ import annotations
 
@@ -21,6 +24,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import urestv_core as core
+import urestv_registro as R
+import urestv_registro_ui as RUI
 
 CFG_PATH = core.data_dir() / "config.json"
 SEARCH_WORKERS = 4
@@ -74,6 +79,16 @@ class App:
         self.q: queue.Queue = queue.Queue()
         self.cfg = load_cfg()
         self.lib = core.Library()
+        self.reg = R.Registro()
+        self.reg_cache: dict[str, str] = {}
+        self._stats_sucias = True
+        if self.reg.nueva and self.lib.items:
+            try:
+                n = self.reg.migrar_biblioteca(self.lib.items)
+                if n:
+                    root.after(600, lambda: self.log(f"Registro creado: se pasaron {n} canciones de la biblioteca anterior."))
+            except Exception:
+                pass
         self.songs: list[core.Song] = []
         self.cancel = threading.Event()
         self.busy = False
@@ -117,9 +132,22 @@ class App:
         self.btn_tools = ttk.Button(top, text="Actualizar herramientas", command=self.update_tools)
         self.btn_tools.grid(row=0, column=1, sticky="e")
 
+        # ---- pestañas: Descargar / Registro / Estadísticas -----------------
+        self.nb = ttk.Notebook(r)
+        self.nb.grid(row=1, column=0, sticky="nsew", padx=8, pady=(6, 8))
+        tab = ttk.Frame(self.nb)
+        tab.columnconfigure(0, weight=1)
+        tab.rowconfigure(0, weight=1)
+        self.nb.add(tab, text="  Descargar  ")
+        self.tab_reg = RUI.RegistroTab(self.nb, self.reg, on_cambio=self._registro_cambio)
+        self.nb.add(self.tab_reg, text="  Registro  ")
+        self.tab_stats = RUI.EstadisticasTab(self.nb, self.reg)
+        self.nb.add(self.tab_stats, text="  Estadísticas  ")
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab)
+
         # ---- cuerpo: lista a la izquierda, resultados a la derecha -------
-        body = ttk.Frame(r, padding=(12, 8, 12, 4))
-        body.grid(row=1, column=0, sticky="nsew")
+        body = ttk.Frame(tab, padding=(4, 8, 4, 4))
+        body.grid(row=0, column=0, sticky="nsew")
         body.columnconfigure(1, weight=1)
         body.rowconfigure(0, weight=1)
 
@@ -152,10 +180,11 @@ class App:
         right.rowconfigure(3, weight=1)
         ttk.Label(right, text="3. Revisa lo encontrado (⚠ = conviene mirarlo)", style="Title.TLabel").grid(
             row=0, column=0, sticky="w", pady=(0, 4))
-        cols = ("n", "estado", "pedida", "video", "canal", "dur")
+        cols = ("n", "estado", "pedida", "registro", "video", "canal", "dur")
         self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
         for c, t, w, a_ in (("n", "#", 32, "e"), ("estado", "Estado", 150, "w"),
-                            ("pedida", "Canción pedida", 190, "w"), ("video", "Video elegido", 230, "w"),
+                            ("pedida", "Canción pedida", 190, "w"), ("registro", "En el registro", 140, "w"),
+                            ("video", "Video elegido", 230, "w"),
                             ("canal", "Canal", 100, "w"), ("dur", "Dur.", 44, "e")):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, minwidth=30, anchor=a_, stretch=(c in ("pedida", "video")))
@@ -187,8 +216,8 @@ class App:
         ttk.Button(bar, text="Quitar de la lista", command=self.remove_song).pack(side="left", padx=6)
 
         # ---- franja de destino y formato ---------------------------------
-        opts = ttk.LabelFrame(r, text="Destino y formato", padding=(10, 4, 10, 6))
-        opts.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 6))
+        opts = ttk.LabelFrame(tab, text="Destino y formato", padding=(10, 4, 10, 6))
+        opts.grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 6))
         opts.columnconfigure(1, weight=1)
         ttk.Label(opts, text="Nombre del pack").grid(row=0, column=0, sticky="w")
         self.var_pack = tk.StringVar(value=self.cfg.get("pack", ""))
@@ -205,15 +234,20 @@ class App:
         self.var_redo = tk.BooleanVar(value=self.cfg.get("redo", False))
         ttk.Checkbutton(opts, text="Volver a descargar\naunque ya exista", variable=self.var_redo).grid(
             row=0, column=4, rowspan=2, sticky="w", padx=(16, 0))
+        ttk.Label(opts, text="Género (para el registro)").grid(row=0, column=5, sticky="w", padx=(16, 0))
+        self.var_genero = tk.StringVar(value=self.cfg.get("genero", ""))
+        self.cb_genero = ttk.Combobox(opts, textvariable=self.var_genero, width=24,
+                                      values=[""] + self.reg.generos())
+        self.cb_genero.grid(row=1, column=5, sticky="w", padx=(16, 0))
         self.lbl_dest = ttk.Label(opts, style="Hint.TLabel")
-        self.lbl_dest.grid(row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.lbl_dest.grid(row=2, column=0, columnspan=6, sticky="w", pady=(4, 0))
         self.var_pack.trace_add("write", lambda *_: self._upd_dest())
         self.var_base.trace_add("write", lambda *_: self._upd_dest())
         self._upd_dest()
 
         # ---- pie ---------------------------------------------------------
-        foot = ttk.Frame(r, padding=(12, 0, 12, 10))
-        foot.grid(row=3, column=0, sticky="ew")
+        foot = ttk.Frame(tab, padding=(4, 0, 4, 6))
+        foot.grid(row=2, column=0, sticky="ew")
         foot.columnconfigure(1, weight=1)
         self.btn_dl = ttk.Button(foot, text="4. Descargar", style="Accent.TButton", command=self.start_download)
         self.btn_dl.grid(row=0, column=0, padx=(0, 10))
@@ -229,6 +263,37 @@ class App:
         self.btn_report.grid(row=0, column=5, padx=(6, 0))
         self.log_box = tk.Text(foot, height=3, state="disabled", font=("Consolas", 9), background="#f6f6f6")
         self.log_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+
+    # ----------------------------------------------------------- registro
+    def _on_tab(self, _e=None) -> None:
+        actual = self.nb.index(self.nb.select())
+        if actual == 2 and self._stats_sucias:
+            self._stats_sucias = False
+            self.tab_stats.recargar()
+        elif actual == 0:
+            self.cb_genero["values"] = [""] + self.reg.generos()
+
+    def _registro_cambio(self) -> None:
+        """Algo cambió en el registro: refresca lo que dependa de él."""
+        self._stats_sucias = True
+        self.reg_cache.clear()
+        for i in range(len(self.songs)):
+            self.update_row(i)
+
+    def reg_text(self, s: core.Song) -> str:
+        k = s.key
+        if k not in self.reg_cache:
+            try:
+                prev = self.reg.por_clave(s.artist, s.title)
+            except Exception:
+                prev = []
+            if prev:
+                r = prev[-1]
+                fecha = r["fecha_montaje"] if r["estado"] == "Montada" and r["fecha_montaje"] else r["fecha_registro"]
+                self.reg_cache[k] = f"{r['estado']}" + (f" {fecha[8:10]}/{fecha[5:7]}" if fecha else "")
+            else:
+                self.reg_cache[k] = ""
+        return self.reg_cache[k]
 
     # --------------------------------------------------------------- helpers
     def log(self, msg: str) -> None:
@@ -314,8 +379,8 @@ class App:
     def row_values(self, i: int) -> tuple:
         s = self.songs[i]
         c = s.current
-        return (i + 1, self.status_text(s), s.query, c.title if c else "", c.channel if c else "",
-                c.duration_str if c else "")
+        return (i + 1, self.status_text(s), s.query, self.reg_text(s), c.title if c else "",
+                c.channel if c else "", c.duration_str if c else "")
 
     def refill_tree(self) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -465,7 +530,11 @@ class App:
             return
         self.songs = songs
         self.sel_index = -1
+        self.reg_cache.clear()
         self.refill_tree()
+        ya = [s for s in songs if self.reg_text(s)]
+        if ya:
+            self.log(f"{len(ya)} de {len(songs)} canciones ya aparecen en el registro (columna «En el registro»).")
         for w in warns:
             self.log(w)
         self.cancel.clear()
@@ -522,9 +591,28 @@ class App:
                 core.APP_NAME, f"Hay {len(rev)} canciones marcadas con ⚠ que no has revisado.\n"
                 "¿Descargar de todos modos con el video que se eligió automáticamente?"):
             return
+        en_reg = [i for i in todo if self.reg_text(self.songs[i])
+                  and not self.reg_text(self.songs[i]).startswith(("Pendiente", "En Proceso"))]
+        if en_reg:
+            ej = "\n".join(f"• {self.songs[i].query}  ({self.reg_text(self.songs[i])})" for i in en_reg[:8])
+            mas = f"\n… y {len(en_reg) - 8} más" if len(en_reg) > 8 else ""
+            resp = messagebox.askyesnocancel(
+                core.APP_NAME, f"{len(en_reg)} canciones ya están en el registro:\n\n{ej}{mas}\n\n"
+                "¿Descargarlas también?\n\nSí = descargar todo   ·   No = saltar esas   ·   Cancelar = no hacer nada")
+            if resp is None:
+                return
+            if resp is False:
+                for i in en_reg:
+                    self.songs[i].status = "Ya en el registro"
+                    self.update_row(i)
+                todo = [i for i in todo if i not in set(en_reg)]
+                if not todo:
+                    messagebox.showinfo(core.APP_NAME, "No quedó nada por descargar.")
+                    return
         dest = self.dest_dir()
         redo = self.var_redo.get()
         pack = self.var_pack.get().strip()
+        genero = self.var_genero.get().strip()
         self.save_state()
         self.cancel.clear()
         self.set_busy(True)
@@ -548,6 +636,7 @@ class App:
                 try:
                     if final.is_file() and not redo:
                         s.status, s.output = "Ya existe en este pack", final
+                        self._anotar(s, pack, fmt, genero)
                     else:
                         prev = self.lib.lookup(s)
                         if (prev and not redo and prev.get("format") == fmt
@@ -555,10 +644,12 @@ class App:
                             dest.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(prev["file"], final)
                             s.status, s.output = f"Ya en {prev['pack']}: copiada", final
+                            self._anotar(s, pack, fmt, genero)
                         else:
                             s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel, on_prog)
                             s.status, s.error = "OK", ""
                             self.lib.add(s, pack, fmt)
+                            self._anotar(s, pack, fmt, genero)
                 except core.Cancelled:
                     s.status = "Detenida"
                     self.q.put(("row", i))
@@ -574,6 +665,14 @@ class App:
                 rp = None
             self.q.put(("download_done", rp))
         threading.Thread(target=work, daemon=True).start()
+
+    def _anotar(self, s: core.Song, pack: str, fmt: str, genero: str) -> None:
+        """Deja la canción en el registro (lo llama el hilo de descarga)."""
+        try:
+            self.reg.registrar_descarga(s, pack, fmt, genero)
+            self.reg_cache.pop(s.key, None)
+        except Exception as e:
+            self.q.put(("log", f"No pude anotar en el registro «{s.query}»: {e}"))
 
     def stop(self) -> None:
         self.cancel.set()
@@ -650,6 +749,8 @@ class App:
                 self.tree.see(str(first))
         elif k == "download_done":
             self.set_busy(False)
+            self.tab_reg.recargar()
+            self._registro_cambio()
             rp = m[1]
             ok = sum(1 for s in self.songs if s.status == "OK")
             skip = sum(1 for s in self.songs if s.status.startswith("Ya"))
@@ -667,6 +768,7 @@ class App:
     # ----------------------------------------------------------------- salir
     def save_state(self) -> None:
         self.cfg.update(pack=self.var_pack.get(), base=self.var_base.get(), fmt=self.var_fmt.get(),
+                        genero=self.var_genero.get(),
                         redo=self.var_redo.get(), geometry=self.root.geometry(),
                         list_text=self.txt.get("1.0", "end").strip())
         save_cfg(self.cfg)
@@ -676,6 +778,10 @@ class App:
             return
         self.cancel.set()
         self.save_state()
+        try:
+            self.reg.close()
+        except Exception:
+            pass
         self.root.destroy()
 
 
