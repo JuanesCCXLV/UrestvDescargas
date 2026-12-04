@@ -1,0 +1,688 @@
+# -*- coding: utf-8 -*-
+"""
+Urestv Descargas - lógica (sin ventanas).
+
+Aquí vive todo lo que NO es interfaz: leer la lista, buscar en YouTube con yt-dlp,
+elegir el mejor candidato, descargar y recodificar con ffmpeg al formato del canal,
+y llevar la biblioteca de lo ya descargado.
+
+Términos, en simple:
+  - yt-dlp : programa que busca y baja videos de YouTube.
+  - ffmpeg : programa que convierte video/audio de un formato a otro.
+  - Deno   : componente que yt-dlp necesita desde nov-2025 para que YouTube
+             le entregue todos los formatos (sin él, a veces faltan calidades).
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import unicodedata
+import urllib.request
+import zipfile
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+APP_NAME = "Urestv Descargas"
+APP_VERSION = "1.0"
+IS_WIN = os.name == "nt"
+EXE = ".exe" if IS_WIN else ""
+
+# --------------------------------------------------------------------------
+# Formato del canal Urestv (idéntico al .bat que se usa hoy)
+# --------------------------------------------------------------------------
+VIDEO_W, VIDEO_H = 1920, 1080
+VIDEO_FILTER = (
+    f"scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease,"
+    f"pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2"
+)
+FFMPEG_VIDEO_ARGS = [
+    "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
+    "-vf", VIDEO_FILTER,
+    "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+]
+FFMPEG_AUDIO_ARGS = ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100"]
+
+# Formato que se pide a yt-dlp: hasta 1080p, prefiere mp4/m4a, y si no hay, lo que haya.
+YTDLP_FORMAT_VIDEO = (
+    "bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b"
+)
+YTDLP_FORMAT_AUDIO = "ba[ext=m4a]/ba/b"
+
+MIN_DURATION = 90          # igual que el .bat: ignora videos de menos de 90 s
+MAX_REASONABLE = 8 * 60    # más de 8 min suele ser enganchado / en vivo / compilación
+
+URL_YTDLP = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+URL_DENO = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip"
+URLS_FFMPEG = [
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+    "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+]
+
+
+class Cancelled(Exception):
+    """El usuario pidió detener el trabajo."""
+
+
+# --------------------------------------------------------------------------
+# Carpetas y herramientas
+# --------------------------------------------------------------------------
+def app_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+def data_dir() -> Path:
+    base = os.environ.get("APPDATA") if IS_WIN else None
+    p = Path(base) / "UrestvDescargas" if base else Path.home() / ".urestv_descargas"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def tools_dir() -> Path:
+    p = data_dir() / "bin"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _extra_search_dirs() -> list[Path]:
+    """Mismos lugares que revisaba el .bat antiguo, más la carpeta de la app."""
+    dirs = [tools_dir(), app_dir(), app_dir() / "bin"]
+    if IS_WIN:
+        dirs += [
+            Path(r"D:\MUSICA"), Path(r"C:\ffmpeg\bin"),
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links",
+            Path(os.environ.get("USERPROFILE", "")) / ".deno" / "bin",
+        ]
+    return dirs
+
+
+def find_tool(name: str) -> Optional[Path]:
+    """Busca yt-dlp / ffmpeg / deno. Primero en la carpeta propia de la app, luego en el PATH."""
+    fname = name + EXE
+    for d in _extra_search_dirs():
+        p = d / fname
+        if p.is_file():
+            return p
+    found = shutil.which(name)
+    return Path(found) if found else None
+
+
+def _popen_flags() -> dict:
+    """Evita que en Windows se abra una ventana negra por cada comando."""
+    if IS_WIN:
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        return {"creationflags": subprocess.CREATE_NO_WINDOW, "startupinfo": si}
+    return {}
+
+
+def _env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def run_capture(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
+    """Ejecuta un comando y devuelve (código, salida normal, mensajes de error)."""
+    p = subprocess.run(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=timeout, env=_env(), **_popen_flags(),
+    )
+    return (p.returncode, p.stdout.decode("utf-8", errors="replace"),
+            p.stderr.decode("utf-8", errors="replace"))
+
+
+def tool_version(path: Path, flag: str = "--version") -> str:
+    try:
+        rc, out, _err = run_capture([str(path), flag], timeout=30)
+        return out.strip().splitlines()[0] if out.strip() else ""
+    except Exception:
+        return ""
+
+
+def ytdlp_age_days(version: str) -> Optional[int]:
+    """yt-dlp numera sus versiones por fecha (2026.11.23). Devuelve cuántos días tiene."""
+    m = re.match(r"(\d{4})\.(\d{2})\.(\d{2})", version or "")
+    if not m:
+        return None
+    try:
+        return (datetime.now() - datetime(int(m[1]), int(m[2]), int(m[3]))).days
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Descarga/instalación de herramientas
+# --------------------------------------------------------------------------
+ProgressFn = Callable[[str, float], None]   # (texto, 0..1)
+
+
+def _download_file(url: str, dest: Path, progress: Optional[ProgressFn], label: str,
+                   cancel: Optional[threading.Event] = None) -> None:
+    req = urllib.request.Request(url, headers={"User-Agent": f"{APP_NAME}/{APP_VERSION}"})
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        while True:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            chunk = r.read(256 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+            got += len(chunk)
+            if progress and total:
+                progress(f"{label}: {got / 1e6:.0f} de {total / 1e6:.0f} MB", got / total)
+    os.replace(tmp, dest)
+
+
+def _extract_one(zip_path: Path, member_suffix: str, dest: Path) -> bool:
+    with zipfile.ZipFile(zip_path) as z:
+        for n in z.namelist():
+            if n.lower().endswith(member_suffix):
+                with z.open(n) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                return True
+    return False
+
+
+def install_ytdlp(progress: Optional[ProgressFn] = None) -> Path:
+    """Baja (o vuelve a bajar = actualiza) la última versión oficial de yt-dlp."""
+    dest = tools_dir() / "yt-dlp.exe"
+    _download_file(URL_YTDLP, dest, progress, "Descargando yt-dlp")
+    return dest
+
+
+def install_deno(progress: Optional[ProgressFn] = None) -> Path:
+    zp = tools_dir() / "deno.zip"
+    _download_file(URL_DENO, zp, progress, "Descargando Deno")
+    dest = tools_dir() / "deno.exe"
+    ok = _extract_one(zp, "deno.exe", dest)
+    zp.unlink(missing_ok=True)
+    if not ok:
+        raise RuntimeError("No encontré deno.exe dentro del archivo descargado.")
+    return dest
+
+
+def install_ffmpeg(progress: Optional[ProgressFn] = None) -> Path:
+    zp = tools_dir() / "ffmpeg.zip"
+    last_err: Optional[Exception] = None
+    for url in URLS_FFMPEG:
+        try:
+            _download_file(url, zp, progress, "Descargando ffmpeg")
+            dest = tools_dir() / "ffmpeg.exe"
+            if _extract_one(zp, "/bin/ffmpeg.exe", dest):
+                _extract_one(zp, "/bin/ffprobe.exe", tools_dir() / "ffprobe.exe")  # opcional
+                zp.unlink(missing_ok=True)
+                return dest
+            last_err = RuntimeError("ffmpeg.exe no estaba dentro del archivo")
+        except Exception as e:  # prueba la siguiente fuente
+            last_err = e
+    zp.unlink(missing_ok=True)
+    raise RuntimeError(f"No se pudo descargar ffmpeg: {last_err}")
+
+
+# --------------------------------------------------------------------------
+# Lista de canciones
+# --------------------------------------------------------------------------
+_STOP = {"de", "del", "la", "las", "los", "el", "y", "e", "the", "and", "sus", "con", "a", "en", "un", "una", "mi", "tu"}
+
+
+def strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+def normalize(s: str) -> str:
+    s = strip_accents(s).lower().replace("'", "").replace("’", "")
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def tokens(s: str) -> list[str]:
+    return [t for t in normalize(s).split() if t not in _STOP and (len(t) > 2 or t.isdigit())]
+
+
+def safe_filename(name: str, limit: int = 150) -> str:
+    name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " ", name)
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return (name[:limit]).strip(" .") or "sin_nombre"
+
+
+@dataclass
+class Candidate:
+    id: str
+    title: str
+    channel: str
+    duration: Optional[int]
+    views: Optional[int]
+    url: str
+    score: float = 0.0
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def duration_str(self) -> str:
+        if not self.duration:
+            return "—"
+        m, s = divmod(int(self.duration), 60)
+        return f"{m}:{s:02d}"
+
+
+@dataclass
+class Song:
+    query: str                       # línea tal cual, ej. "Pastor Lopez - El Hijo Ausente"
+    artist: str
+    title: str
+    forced_url: Optional[str] = None  # si la línea trae "| https://..."
+    # --- estado de trabajo ---
+    candidates: list[Candidate] = field(default_factory=list)
+    chosen: int = -1                  # índice en candidates (-1 = ninguno)
+    needs_review: bool = False
+    status: str = "Pendiente"
+    progress: float = 0.0
+    output: Optional[Path] = None
+    error: str = ""
+
+    @property
+    def key(self) -> str:
+        return normalize(self.query)
+
+    @property
+    def filename(self) -> str:
+        return safe_filename(self.query)
+
+    @property
+    def current(self) -> Optional[Candidate]:
+        return self.candidates[self.chosen] if 0 <= self.chosen < len(self.candidates) else None
+
+
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def parse_list(text: str) -> tuple[list[Song], list[str]]:
+    """Lee la lista pegada/abierta. Devuelve (canciones, avisos)."""
+    songs: list[Song] = []
+    warnings: list[str] = []
+    seen: dict[str, int] = {}
+    for n, raw in enumerate(text.replace("\ufeff", "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        url = None
+        m = _URL_RE.search(line)
+        if m:
+            url = m.group(0)
+            line = (line[:m.start()] + line[m.end():]).strip(" |;\t")
+        if not line:
+            line = url or ""
+        line = re.sub(r"\s+", " ", line)
+        if " - " in line:
+            artist, title = [p.strip() for p in line.split(" - ", 1)]
+        else:
+            artist, title = "", line
+        song = Song(query=line, artist=artist, title=title, forced_url=url)
+        if song.key in seen:
+            warnings.append(f"Línea {n} repetida en la lista, se ignora: {line}")
+            continue
+        seen[song.key] = n
+        songs.append(song)
+    return songs, warnings
+
+
+# --------------------------------------------------------------------------
+# Búsqueda y elección del mejor video
+# --------------------------------------------------------------------------
+_BAD_WORDS = {
+    # palabra: (penalización, nota)   -> solo penaliza si NO está en lo que se pidió
+    "mix": (3.0, "mezcla"), "enganchado": (3.5, "enganchado"), "enganchados": (3.5, "enganchado"),
+    "exitos": (2.5, "recopilación"), "mejores": (2.5, "recopilación"), "coleccion": (2.5, "recopilación"),
+    "completo": (3.0, "álbum/completo"), "album": (3.0, "álbum"), "karaoke": (4.0, "karaoke"),
+    "cover": (3.0, "cover"), "version": (1.0, "otra versión"), "remix": (3.0, "remix"),
+    "reaccion": (4.0, "reacción"), "reaction": (4.0, "reacción"), "tutorial": (4.0, "tutorial"),
+    "live": (2.0, "en vivo"), "vivo": (2.0, "en vivo"), "concierto": (2.0, "en vivo"),
+    "lyrics": (1.5, "solo letra"), "lyric": (1.5, "solo letra"), "letra": (1.5, "solo letra"),
+    "audio": (1.0, "solo audio"), "horas": (3.0, "muy largo"),
+}
+
+
+def score_candidate(song: Song, c: Candidate) -> tuple[float, list[str], bool]:
+    """Devuelve (puntaje, notas, ok_automatico)."""
+    notes: list[str] = []
+    title_n = normalize(c.title)
+    chan_n = normalize(c.channel)
+    both = f"{title_n} {chan_n}"
+    q_tokens_all = set(normalize(song.query).split())
+
+    a_tok = tokens(song.artist)
+    t_tok = tokens(song.title)
+    a_cov = (sum(1 for t in a_tok if t in both) / len(a_tok)) if a_tok else 1.0
+    t_cov = (sum(1 for t in t_tok if t in title_n) / len(t_tok)) if t_tok else 1.0
+
+    score = 4.0 * t_cov + 3.0 * a_cov
+    if t_cov < 0.67:
+        notes.append("el título no coincide bien")
+    if a_cov < 0.5:
+        notes.append("el artista no coincide")
+
+    if "oficial" in title_n or "official" in title_n:
+        score += 2.0
+    if "video oficial" in title_n or "official video" in title_n or "official music video" in title_n:
+        score += 1.0
+    if a_tok and all(t in chan_n for t in a_tok):
+        score += 1.5
+    if chan_n.endswith("vevo"):
+        score += 1.5
+    if chan_n.endswith("topic"):
+        score -= 2.5
+        notes.append("canal 'Topic' (solo audio con imagen fija)")
+
+    penal = 0.0
+    words = set(title_n.split())
+    for w, (p, why) in _BAD_WORDS.items():
+        if w in words and w not in q_tokens_all:
+            penal += p
+            if why not in notes:
+                notes.append(why)
+    score -= penal
+
+    d = c.duration
+    dur_bad = False
+    if d is None:
+        score -= 10
+        notes.append("sin duración (¿en vivo?)")
+        dur_bad = True
+    elif d < MIN_DURATION:
+        score -= 6
+        notes.append("muy corto")
+        dur_bad = True
+    elif d > 9 * 60:
+        score -= 4
+        notes.append("muy largo")
+        dur_bad = True
+    elif d > MAX_REASONABLE:
+        score -= 1.5
+        notes.append("algo largo")
+
+    if c.views:
+        score += min(1.0, math.log10(c.views + 1) / 8)
+
+    ok_auto = t_cov >= 0.67 and a_cov >= 0.5 and penal < 2.0 and not dur_bad
+    return score, notes, ok_auto
+
+
+def _ytdlp_base(ytdlp: Path) -> list[str]:
+    cmd = [str(ytdlp), "--ignore-config", "--no-warnings", "--no-colors", "--encoding", "utf-8"]
+    deno = find_tool("deno")
+    if deno:
+        cmd += ["--js-runtimes", f"deno:{deno}"]
+    return cmd
+
+
+def search_candidates(ytdlp: Path, song: Song, n: int = 6, suffix: str = " Video Oficial") -> None:
+    """Llena song.candidates y elige la mejor. Si la línea trae un enlace, usa ese."""
+    if song.forced_url:
+        cmd = _ytdlp_base(ytdlp) + ["--dump-single-json", "--no-playlist", song.forced_url]
+        rc, out, err = run_capture(cmd, timeout=90)
+        if rc != 0 or "{" not in out:
+            raise RuntimeError(_last_error(err + out) or "No pude leer ese enlace")
+        info = _first_json(out)
+        c = Candidate(
+            id=info.get("id", ""), title=info.get("title", ""),
+            channel=info.get("channel") or info.get("uploader") or "",
+            duration=info.get("duration"), views=info.get("view_count"),
+            url=info.get("webpage_url") or song.forced_url,
+        )
+        c.score, c.notes = 99.0, ["enlace indicado en la lista"]
+        song.candidates, song.chosen, song.needs_review = [c], 0, False
+        return
+
+    q = f"ytsearch{n}:{song.query}{suffix}"
+    cmd = _ytdlp_base(ytdlp) + ["--dump-single-json", "--flat-playlist", q]
+    rc, out, err = run_capture(cmd, timeout=90)
+    if rc != 0 or "{" not in out:
+        raise RuntimeError(_last_error(err + out) or "La búsqueda falló")
+    data = _first_json(out)
+    cands: list[Candidate] = []
+    for e in data.get("entries") or []:
+        if not e or not e.get("id"):
+            continue
+        cands.append(Candidate(
+            id=e["id"], title=e.get("title") or "", channel=e.get("channel") or e.get("uploader") or "",
+            duration=int(e["duration"]) if e.get("duration") else None, views=e.get("view_count"),
+            url=e.get("url") or f"https://www.youtube.com/watch?v={e['id']}",
+        ))
+    if not cands:
+        raise RuntimeError("No encontré resultados")
+    oks = []
+    for c in cands:
+        c.score, c.notes, ok = score_candidate(song, c)
+        oks.append(ok)
+    order = sorted(range(len(cands)), key=lambda i: cands[i].score, reverse=True)
+    cands = [cands[i] for i in order]
+    oks = [oks[i] for i in order]
+    song.candidates, song.chosen = cands, 0
+    song.needs_review = not oks[0]
+
+
+def _first_json(text: str) -> dict:
+    obj, _ = json.JSONDecoder().raw_decode(text[text.find("{"):])
+    return obj
+
+
+def _last_error(text: str) -> str:
+    errs = [l for l in text.splitlines() if "ERROR" in l]
+    msg = errs[-1] if errs else ""
+    msg = re.sub(r"^.*?ERROR:\s*", "", msg).strip()
+    msg = re.sub(r"^\[[^\]]+\]\s*(?:[\w-]{6,}:\s*)?", "", msg)   # quita "[youtube] ID: "
+    low = msg.lower()
+    if "private video" in low:
+        return "Video privado"
+    if "not available" in low or "unavailable" in low:
+        return "Video no disponible (puede estar bloqueado por derechos)"
+    if "sign in" in low or "confirm your age" in low:
+        return "YouTube pide iniciar sesión (restricción de edad)"
+    if "unable to download" in low or "urlopen" in low or "getaddrinfo" in low or "network" in low:
+        return "Sin conexión a internet"
+    return msg[:200]
+
+
+# --------------------------------------------------------------------------
+# Biblioteca (lo ya descargado)
+# --------------------------------------------------------------------------
+class Library:
+    def __init__(self, path: Optional[Path] = None):
+        self.path = path or (data_dir() / "biblioteca.json")
+        self.items: dict[str, dict] = {}
+        try:
+            self.items = json.loads(self.path.read_text(encoding="utf-8"))
+        except Exception:
+            self.items = {}
+
+    def lookup(self, song: Song) -> Optional[dict]:
+        it = self.items.get(song.key)
+        if it and Path(it.get("file", "")).is_file():
+            return it
+        return None
+
+    def add(self, song: Song, pack: str, fmt: str) -> None:
+        c = song.current
+        self.items[song.key] = {
+            "name": song.query, "file": str(song.output), "pack": pack, "format": fmt,
+            "video_id": c.id if c else "", "video_title": c.title if c else "",
+            "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        }
+        self.save()
+
+    def save(self) -> None:
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.items, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+# --------------------------------------------------------------------------
+# Descarga + conversión
+# --------------------------------------------------------------------------
+def _run_streaming(cmd: list[str], on_line: Callable[[str], None], cancel: threading.Event) -> tuple[int, list[str]]:
+    """Ejecuta un comando y entrega cada línea de salida; se puede cancelar."""
+    p = subprocess.Popen(
+        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=_env(), **_popen_flags()
+    )
+    tail: list[str] = []
+    try:
+        assert p.stdout is not None
+        for raw in iter(p.stdout.readline, b""):
+            if cancel.is_set():
+                raise Cancelled()
+            line = raw.decode("utf-8", errors="replace").rstrip()
+            tail.append(line)
+            del tail[:-40]
+            on_line(line)
+        p.wait()
+    except BaseException:
+        p.kill()
+        p.wait()
+        raise
+    return p.returncode, tail
+
+
+_PCT = re.compile(r"(\d+(?:\.\d+)?)%")
+_DUR = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def process_song(
+    song: Song, ytdlp: Path, ffmpeg: Path, dest_dir: Path, fmt: str,
+    cancel: threading.Event, on_progress: Callable[[str, float], None],
+) -> Path:
+    """
+    Baja el video elegido y lo convierte. Todo el trabajo se hace en una carpeta
+    temporal y solo al final se mueve el archivo terminado a la carpeta del pack,
+    así el canal nunca ve archivos a medias.
+    """
+    c = song.current
+    if c is None:
+        raise RuntimeError("No hay video elegido")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tmp_root = dest_dir.parent / ".urestv_tmp"
+    work = tmp_root / c.id
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    is_video = fmt == "video"
+    out_ext = ".mp4" if is_video else ".mp3"
+    final = dest_dir / f"{song.filename}{out_ext}"
+
+    try:
+        # ---- 1) descargar -------------------------------------------------
+        cmd = _ytdlp_base(ytdlp) + [
+            "--no-playlist", "--newline", "--ffmpeg-location", str(ffmpeg.parent),
+            "-f", YTDLP_FORMAT_VIDEO if is_video else YTDLP_FORMAT_AUDIO,
+            "--merge-output-format", "mkv",
+            "--progress-template", "download:DL %(progress._percent_str)s",
+            "-o", str(work / "%(id)s.%(ext)s"), c.url,
+        ]
+        state = {"run": 0, "last": 0.0}
+
+        def on_dl(line: str) -> None:
+            m = _PCT.search(line) if line.startswith("DL ") else None
+            if not m:
+                return
+            pct = float(m.group(1))
+            if pct + 20 < state["last"]:      # empezó el segundo archivo (el audio)
+                state["run"] += 1
+            state["last"] = pct
+            frac = pct / 100
+            base = 0.0 if state["run"] == 0 else 0.85
+            span = 0.85 if state["run"] == 0 else 0.15
+            on_progress(f"Descargando {pct:.0f}%", (base + span * frac) * 0.5)
+
+        on_progress("Buscando el video…", 0.0)
+        rc, tail = _run_streaming(cmd, on_dl, cancel)
+        if rc != 0:
+            raise RuntimeError(_last_error("\n".join(tail)) or "La descarga falló")
+        parts = [p for p in work.iterdir()
+                 if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp"))]
+        if not parts:
+            raise RuntimeError("yt-dlp no entregó ningún archivo")
+        src = max(parts, key=lambda p: p.stat().st_size)
+
+        # ---- 2) convertir -------------------------------------------------
+        out_tmp = work / f"salida{out_ext}"
+        if is_video:
+            conv = FFMPEG_VIDEO_ARGS
+        else:
+            conv = FFMPEG_AUDIO_ARGS + [
+                "-metadata", f"title={song.title}",
+                *(["-metadata", f"artist={song.artist}"] if song.artist else []),
+            ]
+        cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src)]
+        if is_video:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+        cmd += conv + ["-progress", "pipe:1", "-nostats", "-f", "mp4" if is_video else "mp3", str(out_tmp)]
+
+        total = {"s": float(c.duration or 0)}
+
+        def on_ff(line: str) -> None:
+            m = _DUR.search(line)
+            if m and not total["s"]:
+                total["s"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                try:
+                    t = int(line.split("=", 1)[1]) / 1e6
+                except ValueError:
+                    return
+                if total["s"] > 0 and t >= 0:
+                    f = min(1.0, t / total["s"])
+                    on_progress(f"Convirtiendo {f * 100:.0f}%", 0.5 + 0.5 * f)
+
+        on_progress("Convirtiendo…", 0.5)
+        rc, tail = _run_streaming(cmd, on_ff, cancel)
+        if rc != 0 or not out_tmp.is_file() or out_tmp.stat().st_size == 0:
+            last = next((l for l in reversed(tail) if l and "=" not in l[:20]), "")
+            raise RuntimeError(f"ffmpeg no pudo convertir: {last[:160]}")
+
+        # ---- 3) mover al pack (reemplazo atómico) --------------------------
+        os.replace(out_tmp, final)
+        on_progress("Listo", 1.0)
+        return final
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            tmp_root.rmdir()      # solo se borra si quedó vacía
+        except OSError:
+            pass
+
+
+def write_report(pack: str, songs: list[Song]) -> Path:
+    """Guarda el reporte en la carpeta de datos de la app (NO en la del canal)."""
+    lines = [f"{APP_NAME} - reporte de '{pack}' - {datetime.now():%Y-%m-%d %H:%M}", ""]
+    groups = [
+        ("DESCARGADAS", lambda s: s.status == "OK"),
+        ("YA ESTABAN", lambda s: s.status.startswith("Ya")),
+        ("CON PROBLEMAS", lambda s: s.status in ("Error", "No encontrada")),
+        ("SIN PROCESAR", lambda s: s.status in ("Pendiente", "Detenida", "Buscada", "Revisar")),
+    ]
+    for title, test in groups:
+        sel = [s for s in songs if test(s)]
+        if not sel:
+            continue
+        lines.append(f"== {title} ({len(sel)}) ==")
+        for s in sel:
+            extra = f"  -> {s.error}" if s.error else ""
+            vid = f"  [{s.current.title} | {s.current.channel}]" if s.current and title == "DESCARGADAS" else ""
+            lines.append(f"  {s.query}{vid}{extra}")
+        lines.append("")
+    folder = data_dir() / "reportes"
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    p = folder / f"{safe_filename(pack)}_{stamp}.txt"
+    p.write_text("\n".join(lines), encoding="utf-8")
+    return p

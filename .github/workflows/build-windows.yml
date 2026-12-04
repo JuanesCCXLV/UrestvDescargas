@@ -1,0 +1,27 @@
+# Genera "Urestv Descargas.exe" en los servidores de GitHub (Windows), sin instalar nada local.
+# Uso: en GitHub -> pestaña Actions -> "Compilar para Windows" -> Run workflow.
+# Al terminar, el .exe aparece como "Artifacts" al final de la ejecución.
+name: Compilar para Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Instalar PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+      - name: Compilar
+        run: pyinstaller --noconfirm --clean --onefile --windowed --name "Urestv Descargas" urestv_descargas.py
+      - name: Guardar el .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: Urestv-Descargas-windows
+          path: dist/*.exe

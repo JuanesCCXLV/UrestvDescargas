@@ -1,0 +1,695 @@
+# -*- coding: utf-8 -*-
+"""
+Urestv Descargas - programa de escritorio para armar los packs de música del canal.
+
+Flujo:  1) pegas/abres la lista  ->  2) "Buscar videos"  ->  3) revisas lo marcado con ⚠
+        ->  4) "Descargar"  ->  los videos quedan en 1920x1080 listos para la cabecera.
+"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tkinter import filedialog, messagebox, simpledialog, ttk
+
+import urestv_core as core
+
+CFG_PATH = core.data_dir() / "config.json"
+SEARCH_WORKERS = 4
+
+HELP_LIST = (
+    "Una canción por línea:  Artista - Canción\n"
+    "Para forzar un video exacto, agrega  | enlace de YouTube  al final de la línea."
+)
+
+
+def load_cfg() -> dict:
+    try:
+        return json.loads(CFG_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_cfg(cfg: dict) -> None:
+    try:
+        CFG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def open_path(p: Path) -> None:
+    try:
+        if core.IS_WIN:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(p)])
+        else:
+            subprocess.Popen(["xdg-open", str(p)])
+    except Exception as e:
+        messagebox.showerror(core.APP_NAME, f"No pude abrir:\n{p}\n\n{e}")
+
+
+def default_base() -> str:
+    if core.IS_WIN and Path("D:/MUSICA").exists():
+        return r"D:\MUSICA"
+    for name in ("Videos", "Music"):
+        p = Path.home() / name
+        if p.exists():
+            return str(p / "MUSICA")
+    return str(Path.home() / "MUSICA")
+
+
+class App:
+    # ------------------------------------------------------------------ setup
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.q: queue.Queue = queue.Queue()
+        self.cfg = load_cfg()
+        self.lib = core.Library()
+        self.songs: list[core.Song] = []
+        self.cancel = threading.Event()
+        self.busy = False
+        self.ytdlp = self.ffmpeg = self.deno = None
+        self.last_report: Path | None = None
+        self.sel_index = -1
+        self._autoupdated = False
+
+        root.title(f"{core.APP_NAME} {core.APP_VERSION}")
+        root.geometry(self.cfg.get("geometry", "1240x780"))
+        root.minsize(1100, 680)
+        self._style()
+        self._build()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self._pump)
+        root.after(400, self.check_tools)
+
+    def _style(self) -> None:
+        st = ttk.Style()
+        try:
+            st.theme_use("vista" if core.IS_WIN else "clam")
+        except tk.TclError:
+            pass
+        st.configure("Treeview", rowheight=26)
+        st.configure("Accent.TButton", font=("Segoe UI", 10, "bold"), padding=(14, 7))
+        st.configure("Big.TButton", padding=(12, 6))
+        st.configure("Hint.TLabel", foreground="#666666")
+        st.configure("Title.TLabel", font=("Segoe UI", 11, "bold"))
+
+    def _build(self) -> None:
+        r = self.root
+        r.columnconfigure(0, weight=1)
+        r.rowconfigure(1, weight=1)
+
+        # ---- barra de herramientas -------------------------------------
+        top = ttk.Frame(r, padding=(12, 8, 12, 0))
+        top.grid(row=0, column=0, sticky="ew")
+        top.columnconfigure(0, weight=1)
+        self.lbl_tools = ttk.Label(top, text="Revisando herramientas…", style="Hint.TLabel")
+        self.lbl_tools.grid(row=0, column=0, sticky="w")
+        self.btn_tools = ttk.Button(top, text="Actualizar herramientas", command=self.update_tools)
+        self.btn_tools.grid(row=0, column=1, sticky="e")
+
+        # ---- cuerpo: lista a la izquierda, resultados a la derecha -------
+        body = ttk.Frame(r, padding=(12, 8, 12, 4))
+        body.grid(row=1, column=0, sticky="nsew")
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        left = ttk.Frame(body)
+        left.grid(row=0, column=0, sticky="ns", padx=(0, 12))
+        left.rowconfigure(2, weight=1)
+        ttk.Label(left, text="1. Lista de canciones", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(left, text=HELP_LIST, style="Hint.TLabel", wraplength=290, justify="left").grid(
+            row=1, column=0, sticky="w", pady=(2, 6))
+        box = ttk.Frame(left)
+        box.grid(row=2, column=0, sticky="nsew")
+        box.rowconfigure(0, weight=1)
+        self.txt = tk.Text(box, width=36, height=10, wrap="none", undo=True, font=("Segoe UI", 10))
+        sb = ttk.Scrollbar(box, command=self.txt.yview)
+        self.txt.configure(yscrollcommand=sb.set)
+        self.txt.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        self.txt.insert("1.0", self.cfg.get("list_text", ""))
+        row = ttk.Frame(left)
+        row.grid(row=3, column=0, sticky="ew", pady=(6, 8))
+        ttk.Button(row, text="Abrir .txt…", command=self.open_list).pack(side="left")
+        ttk.Button(row, text="Limpiar", command=lambda: self.txt.delete("1.0", "end")).pack(side="left", padx=6)
+        self.btn_search = ttk.Button(left, text="2. Buscar videos", style="Accent.TButton", command=self.start_search)
+        self.btn_search.grid(row=4, column=0, sticky="ew")
+
+        right = ttk.Frame(body)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(1, weight=3)
+        right.rowconfigure(3, weight=1)
+        ttk.Label(right, text="3. Revisa lo encontrado (⚠ = conviene mirarlo)", style="Title.TLabel").grid(
+            row=0, column=0, sticky="w", pady=(0, 4))
+        cols = ("n", "estado", "pedida", "video", "canal", "dur")
+        self.tree = ttk.Treeview(right, columns=cols, show="headings", selectmode="browse")
+        for c, t, w, a_ in (("n", "#", 32, "e"), ("estado", "Estado", 150, "w"),
+                            ("pedida", "Canción pedida", 190, "w"), ("video", "Video elegido", 230, "w"),
+                            ("canal", "Canal", 100, "w"), ("dur", "Dur.", 44, "e")):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, minwidth=30, anchor=a_, stretch=(c in ("pedida", "video")))
+        ysb = ttk.Scrollbar(right, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ysb.set)
+        self.tree.grid(row=1, column=0, sticky="nsew")
+        ysb.grid(row=1, column=1, sticky="ns")
+        self.tree.tag_configure("ok", foreground="#1b7f3b")
+        self.tree.tag_configure("review", background="#fff3cd")
+        self.tree.tag_configure("err", foreground="#b3261e")
+        self.tree.tag_configure("skip", foreground="#777777")
+        self.tree.bind("<<TreeviewSelect>>", self.on_select)
+
+        ttk.Label(right, text="Otras opciones para la canción seleccionada (doble clic para elegir otra)",
+                  style="Hint.TLabel").grid(row=2, column=0, sticky="w", pady=(8, 2))
+        self.alt = ttk.Treeview(right, columns=("video", "canal", "dur", "notas"), show="headings",
+                                selectmode="browse", height=4)
+        for c, t, w in (("video", "Video", 250), ("canal", "Canal", 110), ("dur", "Dur.", 48), ("notas", "Avisos", 220)):
+            self.alt.heading(c, text=t)
+            self.alt.column(c, width=w, minwidth=30, anchor="e" if c == "dur" else "w", stretch=(c in ("video", "notas")))
+        self.alt.grid(row=3, column=0, sticky="nsew")
+        self.alt.tag_configure("chosen", background="#dff0d8")
+        self.alt.bind("<Double-1>", self.choose_alt)
+        bar = ttk.Frame(right)
+        bar.grid(row=4, column=0, sticky="nw", pady=(6, 0))
+        ttk.Button(bar, text="Usar la opción marcada", command=self.choose_alt).pack(side="left")
+        ttk.Button(bar, text="Ver en el navegador", command=self.preview).pack(side="left", padx=6)
+        ttk.Button(bar, text="Pegar otro enlace…", command=self.paste_link).pack(side="left")
+        ttk.Button(bar, text="Quitar de la lista", command=self.remove_song).pack(side="left", padx=6)
+
+        # ---- franja de destino y formato ---------------------------------
+        opts = ttk.LabelFrame(r, text="Destino y formato", padding=(10, 4, 10, 6))
+        opts.grid(row=2, column=0, sticky="ew", padx=12, pady=(4, 6))
+        opts.columnconfigure(1, weight=1)
+        ttk.Label(opts, text="Nombre del pack").grid(row=0, column=0, sticky="w")
+        self.var_pack = tk.StringVar(value=self.cfg.get("pack", ""))
+        ttk.Entry(opts, textvariable=self.var_pack, width=28).grid(row=1, column=0, sticky="ew", padx=(0, 12))
+        ttk.Label(opts, text="Carpeta base").grid(row=0, column=1, sticky="w")
+        self.var_base = tk.StringVar(value=self.cfg.get("base", default_base()))
+        ttk.Entry(opts, textvariable=self.var_base).grid(row=1, column=1, sticky="ew")
+        ttk.Button(opts, text="…", width=3, command=self.pick_base).grid(row=1, column=2, padx=(4, 16))
+        self.var_fmt = tk.StringVar(value=self.cfg.get("fmt", "video"))
+        ttk.Radiobutton(opts, text="Video MP4 1080p (formato del canal)", variable=self.var_fmt,
+                        value="video").grid(row=0, column=3, sticky="w")
+        ttk.Radiobutton(opts, text="Solo audio MP3", variable=self.var_fmt,
+                        value="audio").grid(row=1, column=3, sticky="w")
+        self.var_redo = tk.BooleanVar(value=self.cfg.get("redo", False))
+        ttk.Checkbutton(opts, text="Volver a descargar\naunque ya exista", variable=self.var_redo).grid(
+            row=0, column=4, rowspan=2, sticky="w", padx=(16, 0))
+        self.lbl_dest = ttk.Label(opts, style="Hint.TLabel")
+        self.lbl_dest.grid(row=2, column=0, columnspan=5, sticky="w", pady=(4, 0))
+        self.var_pack.trace_add("write", lambda *_: self._upd_dest())
+        self.var_base.trace_add("write", lambda *_: self._upd_dest())
+        self._upd_dest()
+
+        # ---- pie ---------------------------------------------------------
+        foot = ttk.Frame(r, padding=(12, 0, 12, 10))
+        foot.grid(row=3, column=0, sticky="ew")
+        foot.columnconfigure(1, weight=1)
+        self.btn_dl = ttk.Button(foot, text="4. Descargar", style="Accent.TButton", command=self.start_download)
+        self.btn_dl.grid(row=0, column=0, padx=(0, 10))
+        self.pb = ttk.Progressbar(foot, maximum=100)
+        self.pb.grid(row=0, column=1, sticky="ew")
+        self.lbl_prog = ttk.Label(foot, text="", width=38, anchor="e")
+        self.lbl_prog.grid(row=0, column=2, padx=8)
+        self.btn_stop = ttk.Button(foot, text="Detener", command=self.stop, state="disabled")
+        self.btn_stop.grid(row=0, column=3)
+        self.btn_folder = ttk.Button(foot, text="Abrir carpeta", command=self.open_dest)
+        self.btn_folder.grid(row=0, column=4, padx=(10, 0))
+        self.btn_report = ttk.Button(foot, text="Ver reporte", command=self.open_report, state="disabled")
+        self.btn_report.grid(row=0, column=5, padx=(6, 0))
+        self.log_box = tk.Text(foot, height=3, state="disabled", font=("Consolas", 9), background="#f6f6f6")
+        self.log_box.grid(row=1, column=0, columnspan=6, sticky="ew", pady=(8, 0))
+
+    # --------------------------------------------------------------- helpers
+    def log(self, msg: str) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", msg + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def dest_dir(self) -> Path:
+        return Path(self.var_base.get().strip() or ".") / core.safe_filename(self.var_pack.get().strip() or "SIN NOMBRE")
+
+    def _upd_dest(self) -> None:
+        self.lbl_dest.configure(text=f"Se guardará en:  {self.dest_dir()}")
+
+    def pick_base(self) -> None:
+        d = filedialog.askdirectory(initialdir=self.var_base.get() or None, title="Carpeta base de la música")
+        if d:
+            self.var_base.set(os.path.normpath(d))
+
+    def open_list(self) -> None:
+        f = filedialog.askopenfilename(title="Abrir lista", filetypes=[("Texto", "*.txt"), ("Todos", "*.*")])
+        if not f:
+            return
+        for enc in ("utf-8-sig", "cp1252"):
+            try:
+                text = Path(f).read_text(encoding=enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            messagebox.showerror(core.APP_NAME, "No pude leer ese archivo.")
+            return
+        self.txt.delete("1.0", "end")
+        self.txt.insert("1.0", text)
+        if not self.var_pack.get().strip():
+            stem = Path(f).stem.replace("lista_", "").replace("_", " ").upper()
+            self.var_pack.set("MUSICA " + stem if not stem.startswith("MUSICA") else stem)
+
+    def set_busy(self, busy: bool) -> None:
+        self.busy = busy
+        st = "disabled" if busy else "normal"
+        for b in (self.btn_search, self.btn_dl, self.btn_tools):
+            b.configure(state=st)
+        self.btn_stop.configure(state="normal" if busy else "disabled")
+        if not busy and self.sel_index >= 0:
+            self.fill_alt(self.sel_index)
+
+    def set_progress(self, text: str, frac: float | None) -> None:
+        self.lbl_prog.configure(text=text)
+        if frac is not None:
+            self.pb["value"] = max(0, min(100, frac * 100))
+
+    @staticmethod
+    def status_text(s: core.Song) -> str:
+        st = s.status
+        if st == "OK":
+            return "✔ Listo"
+        if st == "Revisar":
+            return "⚠ Revisar"
+        if st == "Buscada":
+            return "✓ Encontrada"
+        if st == "Error":
+            return "✖ " + (s.error or "Error")[:70]
+        if st == "No encontrada":
+            return "✖ " + (s.error or "No encontrada")[:70]
+        if st.startswith("Ya"):
+            return "● " + st
+        return st
+
+    @staticmethod
+    def status_tag(s: core.Song) -> tuple:
+        st = s.status
+        if st == "OK":
+            return ("ok",)
+        if st == "Revisar":
+            return ("review",)
+        if st in ("Error", "No encontrada"):
+            return ("err",)
+        if st.startswith("Ya"):
+            return ("skip",)
+        return ()
+
+    def row_values(self, i: int) -> tuple:
+        s = self.songs[i]
+        c = s.current
+        return (i + 1, self.status_text(s), s.query, c.title if c else "", c.channel if c else "",
+                c.duration_str if c else "")
+
+    def refill_tree(self) -> None:
+        self.tree.delete(*self.tree.get_children())
+        for i, s in enumerate(self.songs):
+            self.tree.insert("", "end", iid=str(i), values=self.row_values(i), tags=self.status_tag(s))
+        self.alt.delete(*self.alt.get_children())
+
+    def update_row(self, i: int) -> None:
+        if 0 <= i < len(self.songs) and self.tree.exists(str(i)):
+            s = self.songs[i]
+            self.tree.item(str(i), values=self.row_values(i), tags=self.status_tag(s))
+            if i == self.sel_index and not self.busy:
+                self.fill_alt(i)
+
+    # ------------------------------------------------------ alternativas/edición
+    def on_select(self, _e=None) -> None:
+        sel = self.tree.selection()
+        self.sel_index = int(sel[0]) if sel else -1
+        self.fill_alt(self.sel_index)
+
+    def fill_alt(self, i: int) -> None:
+        self.alt.delete(*self.alt.get_children())
+        if i < 0 or i >= len(self.songs):
+            return
+        s = self.songs[i]
+        for k, c in enumerate(s.candidates):
+            self.alt.insert("", "end", iid=str(k), tags=("chosen",) if k == s.chosen else (),
+                            values=(("★ " if k == s.chosen else "") + c.title, c.channel, c.duration_str,
+                                    "; ".join(c.notes)))
+
+    def choose_alt(self, _e=None) -> None:
+        if self.busy:
+            return
+        sel = self.alt.selection()
+        if self.sel_index < 0 or not sel:
+            return
+        s = self.songs[self.sel_index]
+        s.chosen = int(sel[0])
+        s.needs_review = False
+        if s.status in ("Revisar", "Buscada", "Pendiente"):
+            s.status = "Buscada"
+        self.update_row(self.sel_index)
+
+    def preview(self) -> None:
+        if self.sel_index < 0:
+            return
+        s = self.songs[self.sel_index]
+        sel = self.alt.selection()
+        c = s.candidates[int(sel[0])] if sel else s.current
+        if c:
+            webbrowser.open(c.url)
+
+    def paste_link(self) -> None:
+        if self.busy or self.sel_index < 0 or not self.ytdlp:
+            return
+        url = simpledialog.askstring(core.APP_NAME, "Pega el enlace de YouTube del video correcto:", parent=self.root)
+        if not url or not url.strip().lower().startswith("http"):
+            return
+        i = self.sel_index
+        s = self.songs[i]
+        self.set_busy(True)
+        self.set_progress("Leyendo el enlace…", None)
+
+        def work():
+            try:
+                tmp = core.Song(query=s.query, artist=s.artist, title=s.title, forced_url=url.strip())
+                core.search_candidates(self.ytdlp, tmp)
+                s.candidates.insert(0, tmp.candidates[0])
+                s.chosen, s.needs_review, s.status, s.error = 0, False, "Buscada", ""
+            except Exception as e:
+                self.q.put(("log", f"Enlace no válido: {e}"))
+            self.q.put(("row", i))
+            self.q.put(("idle", ""))
+        threading.Thread(target=work, daemon=True).start()
+
+    def remove_song(self) -> None:
+        if self.busy or self.sel_index < 0:
+            return
+        del self.songs[self.sel_index]
+        self.sel_index = -1
+        self.refill_tree()
+
+    # --------------------------------------------------------------- herramientas
+    def check_tools(self) -> None:
+        def work():
+            found = {n: core.find_tool(n) for n in ("yt-dlp", "ffmpeg", "deno")}
+            ver = core.tool_version(found["yt-dlp"]) if found["yt-dlp"] else ""
+            self.q.put(("tools", found, ver))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _tools_label(self, ver: str = "") -> None:
+        def mark(p, extra=""):
+            return ("✔" + extra) if p else "✖ falta"
+        age = core.ytdlp_age_days(ver)
+        extra = f" {ver}" if ver else ""
+        self.lbl_tools.configure(
+            text=f"Herramientas →  yt-dlp {mark(self.ytdlp, extra)}   ·   ffmpeg {mark(self.ffmpeg)}   ·   "
+                 f"Deno {mark(self.deno)}" + (f"   (yt-dlp tiene {age} días)" if age and age > 30 else ""))
+
+    def _install(self, names: list[str], then=None) -> None:
+        """Instala/actualiza herramientas en segundo plano."""
+        self.set_busy(True)
+
+        def work():
+            fns = {"yt-dlp": core.install_ytdlp, "ffmpeg": core.install_ffmpeg, "deno": core.install_deno}
+            err = None
+            for n in names:
+                try:
+                    self.q.put(("log", f"Instalando {n}…"))
+                    fns[n](lambda t, f: self.q.put(("prog", t, f)))
+                    self.q.put(("log", f"{n} listo."))
+                except Exception as e:
+                    err = f"{n}: {e}"
+                    self.q.put(("log", f"No se pudo instalar {err}"))
+            self.q.put(("installed", err, then))
+        threading.Thread(target=work, daemon=True).start()
+
+    def update_tools(self) -> None:
+        if not core.IS_WIN:
+            messagebox.showinfo(core.APP_NAME, "La instalación automática solo funciona en Windows.")
+            return
+        names = ["yt-dlp"] + [n for n, p in (("ffmpeg", self.ffmpeg), ("deno", self.deno)) if not p]
+        self._install(names)
+
+    def ensure_tools(self, need_ffmpeg: bool) -> bool:
+        missing = [n for n, p in (("yt-dlp", self.ytdlp), ("ffmpeg", self.ffmpeg if need_ffmpeg else True))
+                   if not p]
+        if not missing:
+            return True
+        if core.IS_WIN and messagebox.askyesno(
+                core.APP_NAME, "Faltan herramientas (" + ", ".join(missing) + ").\n¿Las instalo ahora? "
+                "Es una sola vez y se bajan de sus páginas oficiales."):
+            self._install(missing + ([] if self.deno else ["deno"]))
+        else:
+            messagebox.showwarning(core.APP_NAME, "Faltan: " + ", ".join(missing))
+        return False
+
+    # -------------------------------------------------------------- buscar
+    def start_search(self) -> None:
+        if self.busy:
+            return
+        songs, warns = core.parse_list(self.txt.get("1.0", "end"))
+        if not songs:
+            messagebox.showinfo(core.APP_NAME, "Escribe o abre primero la lista de canciones.")
+            return
+        if not self.ensure_tools(need_ffmpeg=False):
+            return
+        self.songs = songs
+        self.sel_index = -1
+        self.refill_tree()
+        for w in warns:
+            self.log(w)
+        self.cancel.clear()
+        self.set_busy(True)
+        total = len(songs)
+        self.set_progress(f"Buscando 0 de {total}", 0)
+        done = {"n": 0}
+        lock = threading.Lock()
+
+        def one(i: int) -> None:
+            s = self.songs[i]
+            if self.cancel.is_set():
+                s.status = "Detenida"
+            else:
+                s.status = "Buscando…"
+                self.q.put(("row", i))
+                try:
+                    core.search_candidates(self.ytdlp, s)
+                    s.status = "Revisar" if s.needs_review else "Buscada"
+                except Exception as e:
+                    s.status, s.error = "No encontrada", str(e)
+            with lock:
+                done["n"] += 1
+                n = done["n"]
+            self.q.put(("row", i))
+            self.q.put(("prog", f"Buscando {n} de {total}", n / total))
+
+        def work():
+            with ThreadPoolExecutor(SEARCH_WORKERS) as ex:
+                list(ex.map(one, range(total)))
+            self.q.put(("search_done",))
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------ descargar
+    def start_download(self) -> None:
+        if self.busy:
+            return
+        if not self.songs:
+            messagebox.showinfo(core.APP_NAME, "Primero busca los videos (paso 2).")
+            return
+        if not self.var_pack.get().strip():
+            messagebox.showinfo(core.APP_NAME, "Escribe el nombre del pack (por ejemplo MUSICA DICIEMBRE 3).")
+            return
+        fmt = self.var_fmt.get()
+        if not self.ensure_tools(need_ffmpeg=True):
+            return
+        todo = [i for i, s in enumerate(self.songs)
+                if s.current is not None and not s.status.startswith("OK")]
+        if not todo:
+            messagebox.showinfo(core.APP_NAME, "No hay nada pendiente por descargar.")
+            return
+        rev = [i for i in todo if self.songs[i].status == "Revisar"]
+        if rev and not messagebox.askyesno(
+                core.APP_NAME, f"Hay {len(rev)} canciones marcadas con ⚠ que no has revisado.\n"
+                "¿Descargar de todos modos con el video que se eligió automáticamente?"):
+            return
+        dest = self.dest_dir()
+        redo = self.var_redo.get()
+        pack = self.var_pack.get().strip()
+        self.save_state()
+        self.cancel.clear()
+        self.set_busy(True)
+        self.btn_report.configure(state="disabled")
+        ext = ".mp4" if fmt == "video" else ".mp3"
+        total = len(todo)
+        self.log(f"Descargando {total} canciones a: {dest}")
+
+        def work():
+            for n, i in enumerate(todo):
+                if self.cancel.is_set():
+                    break
+                s = self.songs[i]
+                final = dest / f"{s.filename}{ext}"
+
+                def on_prog(text: str, frac: float, i=i, n=n, s=s):
+                    s.status = text
+                    self.q.put(("row", i))
+                    self.q.put(("prog", f"{n + 1} de {total}: {text}", (n + frac) / total))
+
+                try:
+                    if final.is_file() and not redo:
+                        s.status, s.output = "Ya existe en este pack", final
+                    else:
+                        prev = self.lib.lookup(s)
+                        if (prev and not redo and prev.get("format") == fmt
+                                and Path(prev["file"]).resolve() != final.resolve()):
+                            dest.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(prev["file"], final)
+                            s.status, s.output = f"Ya en {prev['pack']}: copiada", final
+                        else:
+                            s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel, on_prog)
+                            s.status, s.error = "OK", ""
+                            self.lib.add(s, pack, fmt)
+                except core.Cancelled:
+                    s.status = "Detenida"
+                    self.q.put(("row", i))
+                    break
+                except Exception as e:
+                    s.status, s.error = "Error", str(e)
+                    self.q.put(("log", f"✖ {s.query}: {e}"))
+                self.q.put(("row", i))
+                self.q.put(("prog", f"{n + 1} de {total}", (n + 1) / total))
+            try:
+                rp = core.write_report(pack, self.songs)
+            except Exception:
+                rp = None
+            self.q.put(("download_done", rp))
+        threading.Thread(target=work, daemon=True).start()
+
+    def stop(self) -> None:
+        self.cancel.set()
+        self.set_progress("Deteniendo…", None)
+
+    def open_dest(self) -> None:
+        d = self.dest_dir()
+        open_path(d if d.exists() else d.parent if d.parent.exists() else Path.home())
+
+    def open_report(self) -> None:
+        if self.last_report and self.last_report.exists():
+            open_path(self.last_report)
+
+    # ---------------------------------------------------------------- cola UI
+    def _pump(self) -> None:
+        try:
+            while True:
+                self._handle(self.q.get_nowait())
+        except queue.Empty:
+            pass
+        self.root.after(100, self._pump)
+
+    def _handle(self, m: tuple) -> None:
+        k = m[0]
+        if k == "row":
+            self.update_row(m[1])
+        elif k == "log":
+            self.log(m[1])
+        elif k == "prog":
+            self.set_progress(m[1], m[2])
+        elif k == "idle":
+            self.set_busy(False)
+            self.set_progress("", 0)
+        elif k == "tools":
+            found, ver = m[1], m[2]
+            self.ytdlp, self.ffmpeg, self.deno = found["yt-dlp"], found["ffmpeg"], found["deno"]
+            self._tools_label(ver)
+            missing = [n for n, p in found.items() if not p]
+            if missing and core.IS_WIN:
+                if messagebox.askyesno(
+                        core.APP_NAME, "Para funcionar, el programa necesita estas herramientas gratuitas: "
+                        + ", ".join(missing) + ".\n\n• yt-dlp: busca y baja los videos de YouTube.\n"
+                        "• ffmpeg: convierte el video al formato del canal.\n"
+                        "• Deno: componente que hoy exige YouTube para entregar todos los formatos.\n\n"
+                        "¿Instalarlas ahora? (una sola vez, ~200 MB, desde sus páginas oficiales)"):
+                    self._install(missing)
+            else:
+                age = core.ytdlp_age_days(ver)
+                if age is not None and age > 30 and core.IS_WIN and not self._autoupdated:
+                    self._autoupdated = True
+                    self.log(f"yt-dlp tiene {age} días; lo actualizo automáticamente…")
+                    self._install(["yt-dlp"])
+        elif k == "installed":
+            err, then = m[1], m[2]
+            self.set_busy(False)
+            self.set_progress("", 0)
+            self.check_tools()
+            if err:
+                messagebox.showerror(core.APP_NAME, f"No se pudo instalar:\n{err}\n\nRevisa la conexión a internet.")
+            else:
+                self.log("Herramientas listas.")
+                if then:
+                    then()
+        elif k == "search_done":
+            self.set_busy(False)
+            n_rev = sum(1 for s in self.songs if s.status == "Revisar")
+            n_bad = sum(1 for s in self.songs if s.status == "No encontrada")
+            n_ok = sum(1 for s in self.songs if s.status == "Buscada")
+            self.set_progress(f"{n_ok} seguras · {n_rev} por revisar · {n_bad} sin resultado", 1)
+            self.log(f"Búsqueda lista: {n_ok} seguras, {n_rev} por revisar (⚠), {n_bad} sin resultado.")
+            first = next((i for i, s in enumerate(self.songs) if s.status == "Revisar"), None)
+            if first is not None:
+                self.tree.selection_set(str(first))
+                self.tree.see(str(first))
+        elif k == "download_done":
+            self.set_busy(False)
+            rp = m[1]
+            ok = sum(1 for s in self.songs if s.status == "OK")
+            skip = sum(1 for s in self.songs if s.status.startswith("Ya"))
+            bad = sum(1 for s in self.songs if s.status in ("Error", "No encontrada"))
+            stopped = self.cancel.is_set()
+            self.set_progress(("Detenido. " if stopped else "Listo. ") + f"{ok} nuevas · {skip} ya estaban · {bad} con error",
+                              None if stopped else 1)
+            if rp:
+                self.last_report = rp
+                self.btn_report.configure(state="normal")
+            if not stopped:
+                messagebox.showinfo(core.APP_NAME, f"Terminé.\n\n✔ Descargadas: {ok}\n● Ya estaban: {skip}\n"
+                                    f"✖ Con problemas: {bad}\n\nCarpeta: {self.dest_dir()}")
+
+    # ----------------------------------------------------------------- salir
+    def save_state(self) -> None:
+        self.cfg.update(pack=self.var_pack.get(), base=self.var_base.get(), fmt=self.var_fmt.get(),
+                        redo=self.var_redo.get(), geometry=self.root.geometry(),
+                        list_text=self.txt.get("1.0", "end").strip())
+        save_cfg(self.cfg)
+
+    def on_close(self) -> None:
+        if self.busy and not messagebox.askyesno(core.APP_NAME, "Hay un trabajo en curso. ¿Salir y detenerlo?"):
+            return
+        self.cancel.set()
+        self.save_state()
+        self.root.destroy()
+
+
+def main() -> None:
+    if core.IS_WIN:
+        try:
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
