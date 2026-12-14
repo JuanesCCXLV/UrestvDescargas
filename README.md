@@ -3,9 +3,10 @@
 Programa de escritorio (Windows) para armar los packs de música del canal **Urestv**
 del Centro Botánico. Reemplaza el `.bat` + `yt-dlp.exe` + ffmpeg que se usaba a mano.
 
-Deja cada video en el **mismo formato que ya usaba el `.bat`**: MP4 1920×1080, H.264
-(`libx264`, preset `fast`, CRF 20), audio AAC 192 kbps a 48 kHz, con barras negras si el
-original no es 16:9. Esto es lo que espera la cabecera del canal.
+Por defecto deja cada video en el formato **UresTV (AutoPowerTV)**, el que AutoPowerTV lee
+sin dejar la duración en 00:00: MP4, H.264 perfil High 4.1, color yuv420p / Rec. 709,
+1920×1080 a 30 fps constantes, audio AAC 192 kbps a 48 kHz y `+faststart`, con barras
+negras si el original no es 16:9. Se puede cambiar en **Formato…** (ver más abajo).
 
 ## Cómo se usa
 
@@ -21,6 +22,44 @@ original no es 16:9. Esto es lo que espera la cabecera del canal.
 
 Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
 aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
+
+## Formato de video (versión 1.2)
+
+Junto a **Video MP4** está el botón **Formato…**, con tres opciones:
+
+- **UresTV (AutoPowerTV)** — recomendado. MP4 · H.264 High 4.1 · yuv420p · Rec. 709 ·
+  1920×1080 · 30 fps · AAC 192 kbps 48 kHz · `+faststart`.
+- **Personalizado** — los mismos parámetros, editables: resolución (1080p, 720p…), qué hacer si
+  el video no es 16:9 (barras, recortar o estirar), cuadros por segundo (30, 29.97, 60, 59.94,
+  25, 24 u original), calidad CRF, velocidad, perfil/nivel H.264, audio y las casillas Rec. 709
+  y `+faststart`. Para 60 fps el nivel sube solo a 4.2.
+- **Libre** — escribes tú las opciones de ffmpeg (el programa pone la entrada, `-f mp4` y la
+  salida). Trae copiadas las de UresTV como punto de partida y avisa si falta algo que
+  AutoPowerTV necesita.
+
+Qué significa cada cosa: **H.264** es la compresión de video que todo reproductor entiende;
+**yuv420p** es la forma estándar de guardar el color; **AAC** es el audio del MP4; **fps** son
+cuadros por segundo; **CRF** es la calidad (más bajo = mejor y más pesado); **`+faststart`**
+pone el índice del MP4 (donde va la duración) al principio del archivo: **sin eso AutoPowerTV
+muestra 00:00**.
+
+El programa recuerda con qué formato se hizo cada archivo: si cambias el formato, no reutiliza
+(copia) archivos de otros packs hechos con el formato anterior, sino que los vuelve a convertir.
+
+### Revisar / convertir videos
+
+Botón **Revisar / convertir videos…** (arriba). Sirve para los videos que no vienen de YouTube:
+exportados de Premiere, CapCut, generadores de IA, etc.
+
+1. **Agregar videos…** o **Agregar carpeta…**: cada archivo sale con ✔ si AutoPowerTV lo va a
+   leer bien o ✖ con la razón (HEVC/H.265, AV1, ProRes, color que no es yuv420p, más de 1080p,
+   más de 60 fps, audio que no es AAC, o sin `+faststart`).
+2. **Convertir**: convierte los que tienen ✖ (o los seleccionados) con el formato elegido en
+   **Formato…**. Quedan en una subcarpeta **Convertidos UresTV** junto a cada archivo, con el
+   mismo nombre en `.mp4`. El original no se toca.
+
+Si exportas tú mismo desde Premiere/CapCut: MP4 (H.264), perfil Main o High, Rec. 709 / 4:2:0,
+audio AAC 44.1 o 48 kHz. Evita HEVC (H.265), AV1 o ProRes.
 
 ## Registro de canciones (versión 1.1)
 

@@ -30,24 +30,18 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
+import urestv_perfiles as perfiles
+
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
 # --------------------------------------------------------------------------
-# Formato del canal Urestv (idéntico al .bat que se usa hoy)
+# Formato del canal Urestv. Por defecto, el que pide AutoPowerTV (ver urestv_perfiles.py):
+# MP4, H.264 high yuv420p, 1920x1080 a 30 fps, AAC 192 kbps y +faststart.
 # --------------------------------------------------------------------------
-VIDEO_W, VIDEO_H = 1920, 1080
-VIDEO_FILTER = (
-    f"scale={VIDEO_W}:{VIDEO_H}:force_original_aspect_ratio=decrease,"
-    f"pad={VIDEO_W}:{VIDEO_H}:(ow-iw)/2:(oh-ih)/2"
-)
-FFMPEG_VIDEO_ARGS = [
-    "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-    "-vf", VIDEO_FILTER,
-    "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
-]
+FFMPEG_VIDEO_ARGS = perfiles.args_perfil(perfiles.URESTV)
 FFMPEG_AUDIO_ARGS = ["-vn", "-c:a", "libmp3lame", "-b:a", "192k", "-ar", "44100"]
 
 # Formato que se pide a yt-dlp: hasta 1080p, prefiere mp4/m4a, y si no hay, lo que haya.
@@ -562,6 +556,7 @@ _DUR = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 def process_song(
     song: Song, ytdlp: Path, ffmpeg: Path, dest_dir: Path, fmt: str,
     cancel: threading.Event, on_progress: Callable[[str, float], None],
+    video_args: Optional[list[str]] = None,
 ) -> Path:
     """
     Baja el video elegido y lo convierte. Todo el trabajo se hace en una carpeta
@@ -617,37 +612,14 @@ def process_song(
         # ---- 2) convertir -------------------------------------------------
         out_tmp = work / f"salida{out_ext}"
         if is_video:
-            conv = FFMPEG_VIDEO_ARGS
+            conv = list(video_args or FFMPEG_VIDEO_ARGS)
         else:
             conv = FFMPEG_AUDIO_ARGS + [
                 "-metadata", f"title={song.title}",
                 *(["-metadata", f"artist={song.artist}"] if song.artist else []),
             ]
-        cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src)]
-        if is_video:
-            cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
-        cmd += conv + ["-progress", "pipe:1", "-nostats", "-f", "mp4" if is_video else "mp3", str(out_tmp)]
-
-        total = {"s": float(c.duration or 0)}
-
-        def on_ff(line: str) -> None:
-            m = _DUR.search(line)
-            if m and not total["s"]:
-                total["s"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
-            if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
-                try:
-                    t = int(line.split("=", 1)[1]) / 1e6
-                except ValueError:
-                    return
-                if total["s"] > 0 and t >= 0:
-                    f = min(1.0, t / total["s"])
-                    on_progress(f"Convirtiendo {f * 100:.0f}%", 0.5 + 0.5 * f)
-
-        on_progress("Convirtiendo…", 0.5)
-        rc, tail = _run_streaming(cmd, on_ff, cancel)
-        if rc != 0 or not out_tmp.is_file() or out_tmp.stat().st_size == 0:
-            last = next((l for l in reversed(tail) if l and "=" not in l[:20]), "")
-            raise RuntimeError(f"ffmpeg no pudo convertir: {last[:160]}")
+        ffmpeg_convert(ffmpeg, src, out_tmp, conv, is_video, float(c.duration or 0),
+                       cancel, on_progress, base=0.5, span=0.5)
 
         # ---- 3) mover al pack (reemplazo atómico) --------------------------
         os.replace(out_tmp, final)
@@ -659,6 +631,64 @@ def process_song(
             tmp_root.rmdir()      # solo se borra si quedó vacía
         except OSError:
             pass
+
+
+def ffmpeg_convert(
+    ffmpeg: Path, src: Path, out: Path, conv: list[str], is_video: bool, total_s: float,
+    cancel: threading.Event, on_progress: Callable[[str, float], None],
+    base: float = 0.0, span: float = 1.0,
+) -> None:
+    """Convierte src -> out con las opciones conv, avisando el avance (base..base+span)."""
+    cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src)]
+    if is_video:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
+    cmd += conv + ["-progress", "pipe:1", "-nostats", "-f", "mp4" if is_video else "mp3", str(out)]
+    total = {"s": float(total_s or 0)}
+
+    def on_ff(line: str) -> None:
+        m = _DUR.search(line)
+        if m and not total["s"]:
+            total["s"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+        if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            try:
+                t = int(line.split("=", 1)[1]) / 1e6
+            except ValueError:
+                return
+            if total["s"] > 0 and t >= 0:
+                f = min(1.0, t / total["s"])
+                on_progress(f"Convirtiendo {f * 100:.0f}%", base + span * f)
+
+    on_progress("Convirtiendo…", base)
+    rc, tail = _run_streaming(cmd, on_ff, cancel)
+    if rc != 0 or not out.is_file() or out.stat().st_size == 0:
+        last = next((l for l in reversed(tail) if l and "=" not in l[:20]), "")
+        raise RuntimeError(f"ffmpeg no pudo convertir: {last[:160]}")
+
+
+def revisar_archivo(ffmpeg: Path, path: Path) -> perfiles.Revision:
+    """Revisa si un video cumple lo que pide AutoPowerTV (sin modificarlo)."""
+    rc, out, err = run_capture([str(ffmpeg), "-hide_banner", "-nostdin", "-i", str(path)], timeout=60)
+    return perfiles.revisar_salida_ffmpeg(path, err + out)
+
+
+def convert_local(
+    ffmpeg: Path, src: Path, out_dir: Path, conv: list[str],
+    cancel: threading.Event, on_progress: Callable[[str, float], None],
+) -> Path:
+    """Convierte un archivo del computador al formato elegido. Deja el resultado en
+    out_dir con el mismo nombre y extensión .mp4; nunca toca el original."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    final = out_dir / f"{src.stem}.mp4"
+    if final.resolve() == src.resolve():
+        raise RuntimeError("La salida sería el mismo archivo original")
+    tmp = out_dir / f".{src.stem}.urestv_tmp.mp4"
+    try:
+        ffmpeg_convert(ffmpeg, src, tmp, conv, True, 0.0, cancel, on_progress)
+        os.replace(tmp, final)
+    finally:
+        tmp.unlink(missing_ok=True)
+    on_progress("Listo", 1.0)
+    return final
 
 
 def write_report(pack: str, songs: list[Song]) -> Path:

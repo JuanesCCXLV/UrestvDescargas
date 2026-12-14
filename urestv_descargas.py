@@ -24,6 +24,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import urestv_core as core
+import urestv_perfiles as PERF
+import urestv_perfiles_ui as PUI
 import urestv_registro as R
 import urestv_registro_ui as RUI
 
@@ -129,8 +131,10 @@ class App:
         top.columnconfigure(0, weight=1)
         self.lbl_tools = ttk.Label(top, text="Revisando herramientas…", style="Hint.TLabel")
         self.lbl_tools.grid(row=0, column=0, sticky="w")
+        self.btn_conv = ttk.Button(top, text="Revisar / convertir videos…", command=self.open_convert)
+        self.btn_conv.grid(row=0, column=1, sticky="e", padx=(0, 6))
         self.btn_tools = ttk.Button(top, text="Actualizar herramientas", command=self.update_tools)
-        self.btn_tools.grid(row=0, column=1, sticky="e")
+        self.btn_tools.grid(row=0, column=2, sticky="e")
 
         # ---- pestañas: Descargar / Registro / Estadísticas -----------------
         self.nb = ttk.Notebook(r)
@@ -227,8 +231,13 @@ class App:
         ttk.Entry(opts, textvariable=self.var_base).grid(row=1, column=1, sticky="ew")
         ttk.Button(opts, text="…", width=3, command=self.pick_base).grid(row=1, column=2, padx=(4, 16))
         self.var_fmt = tk.StringVar(value=self.cfg.get("fmt", "video"))
-        ttk.Radiobutton(opts, text="Video MP4 1080p (formato del canal)", variable=self.var_fmt,
-                        value="video").grid(row=0, column=3, sticky="w")
+        vrow = ttk.Frame(opts)
+        vrow.grid(row=0, column=3, sticky="w")
+        ttk.Radiobutton(vrow, text="Video MP4:", variable=self.var_fmt, value="video").pack(side="left")
+        self.lbl_perfil = ttk.Label(vrow, text="", font=("Segoe UI", 9, "bold"))
+        self.lbl_perfil.pack(side="left", padx=(4, 6))
+        self.btn_perfil = ttk.Button(vrow, text="Formato…", command=self.pick_profile)
+        self.btn_perfil.pack(side="left")
         ttk.Radiobutton(opts, text="Solo audio MP3", variable=self.var_fmt,
                         value="audio").grid(row=1, column=3, sticky="w")
         self.var_redo = tk.BooleanVar(value=self.cfg.get("redo", False))
@@ -241,6 +250,9 @@ class App:
         self.cb_genero.grid(row=1, column=5, sticky="w", padx=(16, 0))
         self.lbl_dest = ttk.Label(opts, style="Hint.TLabel")
         self.lbl_dest.grid(row=2, column=0, columnspan=6, sticky="w", pady=(4, 0))
+        self.lbl_perfil_det = ttk.Label(opts, style="Hint.TLabel")
+        self.lbl_perfil_det.grid(row=3, column=0, columnspan=6, sticky="w")
+        self._upd_perfil()
         self.var_pack.trace_add("write", lambda *_: self._upd_dest())
         self.var_base.trace_add("write", lambda *_: self._upd_dest())
         self._upd_dest()
@@ -308,6 +320,43 @@ class App:
     def _upd_dest(self) -> None:
         self.lbl_dest.configure(text=f"Se guardará en:  {self.dest_dir()}")
 
+    def video_args(self) -> tuple[list[str], str, str]:
+        """(opciones de ffmpeg, clave del formato, descripción) según el formato elegido."""
+        return PERF.resolver(self.cfg)
+
+    def _upd_perfil(self) -> None:
+        self.lbl_perfil.configure(text=PERF.nombre_modo(self.cfg).split(" (")[0])
+        try:
+            _a, _k, desc = self.video_args()
+        except ValueError as e:
+            desc = f"⚠ El formato tiene errores: {e}"
+        self.lbl_perfil_det.configure(text="Formato del video:  " + desc[:220])
+
+    def pick_profile(self) -> None:
+        if self.busy:
+            return
+        d = PUI.PerfilDialog(self.root, self.cfg)
+        self.root.wait_window(d)
+        if d.result:
+            self.cfg.update(d.result)
+            self.var_fmt.set("video")
+            self.save_state()
+            self._upd_perfil()
+            self.log("Formato de video: " + PERF.nombre_modo(self.cfg))
+
+    def open_convert(self) -> None:
+        if self.busy:
+            return
+        w = getattr(self, "_conv_win", None)
+        if w is not None and w.winfo_exists():
+            w.lift()
+            return
+
+        def args():
+            a, _k, desc = self.video_args()
+            return a, desc
+        self._conv_win = PUI.ConvertirVentana(self.root, lambda: self.ffmpeg, args, self.set_busy)
+
     def pick_base(self) -> None:
         d = filedialog.askdirectory(initialdir=self.var_base.get() or None, title="Carpeta base de la música")
         if d:
@@ -335,7 +384,7 @@ class App:
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
         st = "disabled" if busy else "normal"
-        for b in (self.btn_search, self.btn_dl, self.btn_tools):
+        for b in (self.btn_search, self.btn_dl, self.btn_tools, self.btn_conv, self.btn_perfil):
             b.configure(state=st)
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if not busy and self.sel_index >= 0:
@@ -579,6 +628,14 @@ class App:
             messagebox.showinfo(core.APP_NAME, "Escribe el nombre del pack (por ejemplo MUSICA DICIEMBRE 3).")
             return
         fmt = self.var_fmt.get()
+        vargs, fmt_key = None, "audio"
+        if fmt == "video":
+            try:
+                vargs, fmt_key, _desc = self.video_args()
+            except ValueError as e:
+                messagebox.showwarning(core.APP_NAME, f"El formato de video tiene errores:\n{e}\n\n"
+                                       "Corrígelo en «Formato…».")
+                return
         if not self.ensure_tools(need_ffmpeg=True):
             return
         todo = [i for i, s in enumerate(self.songs)
@@ -620,6 +677,8 @@ class App:
         ext = ".mp4" if fmt == "video" else ".mp3"
         total = len(todo)
         self.log(f"Descargando {total} canciones a: {dest}")
+        if fmt == "video":
+            self.log("Formato: " + PERF.nombre_modo(self.cfg))
 
         def work():
             for n, i in enumerate(todo):
@@ -636,20 +695,21 @@ class App:
                 try:
                     if final.is_file() and not redo:
                         s.status, s.output = "Ya existe en este pack", final
-                        self._anotar(s, pack, fmt, genero)
+                        self._anotar(s, pack, fmt_key, genero)
                     else:
                         prev = self.lib.lookup(s)
-                        if (prev and not redo and prev.get("format") == fmt
+                        if (prev and not redo and prev.get("format") == fmt_key
                                 and Path(prev["file"]).resolve() != final.resolve()):
                             dest.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(prev["file"], final)
                             s.status, s.output = f"Ya en {prev['pack']}: copiada", final
-                            self._anotar(s, pack, fmt, genero)
+                            self._anotar(s, pack, fmt_key, genero)
                         else:
-                            s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel, on_prog)
+                            s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel,
+                                                         on_prog, video_args=vargs)
                             s.status, s.error = "OK", ""
-                            self.lib.add(s, pack, fmt)
-                            self._anotar(s, pack, fmt, genero)
+                            self.lib.add(s, pack, fmt_key)
+                            self._anotar(s, pack, fmt_key, genero)
                 except core.Cancelled:
                     s.status = "Detenida"
                     self.q.put(("row", i))
