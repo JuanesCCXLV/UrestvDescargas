@@ -30,6 +30,7 @@ import urestv_registro as R
 import urestv_registro_ui as RUI
 
 CFG_PATH = core.data_dir() / "config.json"
+SESSION_PATH = core.data_dir() / "sesion.json"   # búsqueda y revisión en curso (se guarda sola)
 SEARCH_WORKERS = 4
 
 HELP_LIST = (
@@ -107,6 +108,7 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._pump)
         root.after(400, self.check_tools)
+        root.after(800, self.offer_restore)
 
     def _style(self) -> None:
         st = ttk.Style()
@@ -307,6 +309,55 @@ class App:
                 self.reg_cache[k] = ""
         return self.reg_cache[k]
 
+    # ---------------------------------------------------------------- sesión
+    def save_session(self) -> None:
+        """Guarda la lista buscada/revisada para no perderla si el PC se apaga o se suspende."""
+        if not self.songs:
+            return
+        try:
+            core.save_session(SESSION_PATH, {
+                "pack": self.var_pack.get(), "base": self.var_base.get(), "fmt": self.var_fmt.get(),
+                "fecha": core.datetime.now().strftime("%Y-%m-%d %H:%M"),
+                "songs": [core.song_to_dict(x) for x in self.songs],
+            })
+        except Exception as e:
+            self.log(f"No pude guardar la sesión: {e}")
+
+    @staticmethod
+    def _pendientes(songs: list) -> int:
+        return sum(1 for x in songs if x.current is not None and x.status != "OK" and not x.status.startswith("Ya"))
+
+    def offer_restore(self) -> None:
+        d = core.load_session(SESSION_PATH)
+        if not d or not d.get("songs") or self.songs:
+            return
+        songs = d["songs"]
+        pend = self._pendientes(songs)
+        if not pend:
+            return
+        hechas = sum(1 for x in songs if x.status == "OK" or x.status.startswith("Ya"))
+        if not messagebox.askyesno(
+                core.APP_NAME,
+                f"Hay una sesión sin terminar del {d.get('fecha', '')}:\n\n"
+                f"Pack: {d.get('pack') or '(sin nombre)'}\n"
+                f"{len(songs)} canciones · {hechas} ya descargadas · {pend} por descargar\n\n"
+                "Se conservan los videos que se eligieron y revisaron.\n¿Recuperarla?"):
+            self.log("Sesión anterior no recuperada (sigue guardada hasta la próxima búsqueda).")
+            return
+        self.songs = songs
+        if d.get("pack"):
+            self.var_pack.set(d["pack"])
+        if d.get("base"):
+            self.var_base.set(d["base"])
+        if d.get("fmt"):
+            self.var_fmt.set(d["fmt"])
+        self.reg_cache.clear()
+        self.refill_tree()
+        n_rev = sum(1 for x in songs if x.status == "Revisar")
+        self.log(f"Sesión recuperada: {hechas} ya descargadas, {pend} por descargar"
+                 + (f", {n_rev} aún por revisar (⚠)." if n_rev else ". Pulsa «4. Descargar» para seguir."))
+        self.set_progress(f"Sesión recuperada: faltan {pend}", hechas / max(1, len(songs)))
+
     # --------------------------------------------------------------- helpers
     def log(self, msg: str) -> None:
         self.log_box.configure(state="normal")
@@ -472,6 +523,7 @@ class App:
         if s.status in ("Revisar", "Buscada", "Pendiente"):
             s.status = "Buscada"
         self.update_row(self.sel_index)
+        self.save_session()
 
     def preview(self) -> None:
         if self.sel_index < 0:
@@ -502,6 +554,7 @@ class App:
             except Exception as e:
                 self.q.put(("log", f"Enlace no válido: {e}"))
             self.q.put(("row", i))
+            self.q.put(("session",))
             self.q.put(("idle", ""))
         threading.Thread(target=work, daemon=True).start()
 
@@ -511,6 +564,7 @@ class App:
         del self.songs[self.sel_index]
         self.sel_index = -1
         self.refill_tree()
+        self.save_session()
 
     # --------------------------------------------------------------- herramientas
     def check_tools(self) -> None:
@@ -577,6 +631,20 @@ class App:
             return
         if not self.ensure_tools(need_ffmpeg=False):
             return
+        revisadas = sum(1 for x in self.songs if x.current is not None and x.status != "OK"
+                        and not x.status.startswith("Ya"))
+        if revisadas and not messagebox.askyesno(
+                core.APP_NAME, f"Ya hay {revisadas} canciones buscadas y sin descargar en la tabla.\n"
+                "Si buscas de nuevo se pierden los videos que elegiste en la revisión.\n\n¿Buscar de nuevo?"):
+            return
+        # Lo que ya está en la carpeta del pack no se vuelve a buscar.
+        if not self.var_redo.get():
+            ext = ".mp4" if self.var_fmt.get() == "video" else ".mp3"
+            dest = self.dest_dir()
+            for x in songs:
+                f = dest / f"{x.filename}{ext}"
+                if f.is_file():
+                    x.status, x.output = "Ya existe en este pack", f
         self.songs = songs
         self.sel_index = -1
         self.reg_cache.clear()
@@ -595,7 +663,9 @@ class App:
 
         def one(i: int) -> None:
             s = self.songs[i]
-            if self.cancel.is_set():
+            if s.status.startswith("Ya"):
+                pass
+            elif self.cancel.is_set():
                 s.status = "Detenida"
             else:
                 s.status = "Buscando…"
@@ -610,9 +680,11 @@ class App:
                 n = done["n"]
             self.q.put(("row", i))
             self.q.put(("prog", f"Buscando {n} de {total}", n / total))
+            if n % 25 == 0:
+                self.q.put(("session",))
 
         def work():
-            with ThreadPoolExecutor(SEARCH_WORKERS) as ex:
+            with core.KeepAwake(), ThreadPoolExecutor(SEARCH_WORKERS) as ex:
                 list(ex.map(one, range(total)))
             self.q.put(("search_done",))
         threading.Thread(target=work, daemon=True).start()
@@ -680,50 +752,61 @@ class App:
         if fmt == "video":
             self.log("Formato: " + PERF.nombre_modo(self.cfg))
 
+        try:
+            core.clean_tmp(dest.parent)
+        except Exception:
+            pass
+        self.save_session()
+        awake = core.KeepAwake()
+
         def work():
-            for n, i in enumerate(todo):
-                if self.cancel.is_set():
-                    break
-                s = self.songs[i]
-                final = dest / f"{s.filename}{ext}"
+            with awake:
+                if not awake.ok:
+                    self.q.put(("log", "Aviso: no pude impedir que el PC se suspenda; revisa las opciones de energía."))
+                for n, i in enumerate(todo):
+                    if self.cancel.is_set():
+                        break
+                    s = self.songs[i]
+                    final = dest / f"{s.filename}{ext}"
 
-                def on_prog(text: str, frac: float, i=i, n=n, s=s):
-                    s.status = text
-                    self.q.put(("row", i))
-                    self.q.put(("prog", f"{n + 1} de {total}: {text}", (n + frac) / total))
+                    def on_prog(text: str, frac: float, i=i, n=n, s=s):
+                        s.status = text
+                        self.q.put(("row", i))
+                        self.q.put(("prog", f"{n + 1} de {total}: {text}", (n + frac) / total))
 
-                try:
-                    if final.is_file() and not redo:
-                        s.status, s.output = "Ya existe en este pack", final
-                        self._anotar(s, pack, fmt_key, genero)
-                    else:
-                        prev = self.lib.lookup(s)
-                        if (prev and not redo and prev.get("format") == fmt_key
-                                and Path(prev["file"]).resolve() != final.resolve()):
-                            dest.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(prev["file"], final)
-                            s.status, s.output = f"Ya en {prev['pack']}: copiada", final
+                    try:
+                        if final.is_file() and not redo:
+                            s.status, s.output = "Ya existe en este pack", final
                             self._anotar(s, pack, fmt_key, genero)
                         else:
-                            s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel,
-                                                         on_prog, video_args=vargs)
-                            s.status, s.error = "OK", ""
-                            self.lib.add(s, pack, fmt_key)
-                            self._anotar(s, pack, fmt_key, genero)
-                except core.Cancelled:
-                    s.status = "Detenida"
+                            prev = self.lib.lookup(s)
+                            if (prev and not redo and prev.get("format") == fmt_key
+                                    and Path(prev["file"]).resolve() != final.resolve()):
+                                dest.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(prev["file"], final)
+                                s.status, s.output = f"Ya en {prev['pack']}: copiada", final
+                                self._anotar(s, pack, fmt_key, genero)
+                            else:
+                                s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel,
+                                                             on_prog, video_args=vargs)
+                                s.status, s.error = "OK", ""
+                                self.lib.add(s, pack, fmt_key)
+                                self._anotar(s, pack, fmt_key, genero)
+                    except core.Cancelled:
+                        s.status = "Detenida"
+                        self.q.put(("row", i))
+                        break
+                    except Exception as e:
+                        s.status, s.error = "Error", str(e)
+                        self.q.put(("log", f"✖ {s.query}: {e}"))
                     self.q.put(("row", i))
-                    break
-                except Exception as e:
-                    s.status, s.error = "Error", str(e)
-                    self.q.put(("log", f"✖ {s.query}: {e}"))
-                self.q.put(("row", i))
-                self.q.put(("prog", f"{n + 1} de {total}", (n + 1) / total))
-            try:
-                rp = core.write_report(pack, self.songs)
-            except Exception:
-                rp = None
-            self.q.put(("download_done", rp))
+                    self.q.put(("session",))
+                    self.q.put(("prog", f"{n + 1} de {total}", (n + 1) / total))
+                try:
+                    rp = core.write_report(pack, self.songs)
+                except Exception:
+                    rp = None
+                self.q.put(("download_done", rp))
         threading.Thread(target=work, daemon=True).start()
 
     def _anotar(self, s: core.Song, pack: str, fmt: str, genero: str) -> None:
@@ -763,6 +846,8 @@ class App:
             self.log(m[1])
         elif k == "prog":
             self.set_progress(m[1], m[2])
+        elif k == "session":
+            self.save_session()
         elif k == "idle":
             self.set_busy(False)
             self.set_progress("", 0)
@@ -798,6 +883,7 @@ class App:
                     then()
         elif k == "search_done":
             self.set_busy(False)
+            self.save_session()
             n_rev = sum(1 for s in self.songs if s.status == "Revisar")
             n_bad = sum(1 for s in self.songs if s.status == "No encontrada")
             n_ok = sum(1 for s in self.songs if s.status == "Buscada")
@@ -809,6 +895,7 @@ class App:
                 self.tree.see(str(first))
         elif k == "download_done":
             self.set_busy(False)
+            self.save_session()
             self.tab_reg.recargar()
             self._registro_cambio()
             rp = m[1]
@@ -838,6 +925,7 @@ class App:
             return
         self.cancel.set()
         self.save_state()
+        self.save_session()
         try:
             self.reg.close()
         except Exception:

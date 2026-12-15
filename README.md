@@ -23,6 +23,22 @@ negras si el original no es 16:9. Se puede cambiar en **Formato…** (ver más a
 Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
 aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
 
+## Listas grandes y apagones (versión 1.3)
+
+- **La revisión ya no se pierde.** La lista buscada, con el video elegido para cada canción
+  (incluidos los que cambiaste a mano o pegaste con enlace), se guarda sola en `sesion.json`
+  después de buscar, de cada cambio en la revisión y de cada canción descargada. Si el PC se
+  apaga, se suspende o el programa se cierra, al abrirlo de nuevo pregunta
+  **«¿Recuperar la sesión?»**; di que sí y pulsa **4. Descargar** para seguir donde iba.
+- **No deja que el PC se suspenda** mientras busca o descarga (en Windows y en Linux).
+  Ojo: no puede evitar la suspensión al **cerrar la tapa** del portátil ni por **batería baja**;
+  para dejarlo toda la noche, déjalo conectado al cargador y con la tapa abierta.
+- **Al buscar, se salta lo que ya está en la carpeta del pack**, así no se vuelven a buscar ni
+  a revisar las canciones ya descargadas (salvo que marques «Volver a descargar»).
+- Si pulsas «Buscar videos» con una lista ya revisada y sin descargar, pide confirmación antes
+  de borrar esas elecciones.
+- Al empezar a descargar se limpia lo que haya quedado a medias de una descarga interrumpida.
+
 ## Formato de video (versión 1.2)
 
 Junto a **Video MP4** está el botón **Formato…**, con tres opciones:

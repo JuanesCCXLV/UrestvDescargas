@@ -33,7 +33,7 @@ from typing import Callable, Optional
 import urestv_perfiles as perfiles
 
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
@@ -297,6 +297,106 @@ class Song:
     @property
     def current(self) -> Optional[Candidate]:
         return self.candidates[self.chosen] if 0 <= self.chosen < len(self.candidates) else None
+
+
+# Estados que se conservan al guardar la sesión; los "Descargando 40%" y similares
+# se vuelven a "Buscada"/"Revisar" porque ese trabajo quedó a medias.
+_ESTADOS_FIJOS = {"OK", "Revisar", "Buscada", "Pendiente", "No encontrada", "Error"}
+
+
+def song_to_dict(s: Song) -> dict:
+    return {
+        "query": s.query, "artist": s.artist, "title": s.title, "forced_url": s.forced_url,
+        "candidates": [{"id": c.id, "title": c.title, "channel": c.channel, "duration": c.duration,
+                        "views": c.views, "url": c.url, "score": c.score, "notes": c.notes}
+                       for c in s.candidates],
+        "chosen": s.chosen, "needs_review": s.needs_review, "status": s.status,
+        "output": str(s.output) if s.output else "", "error": s.error,
+    }
+
+
+def song_from_dict(d: dict) -> Song:
+    s = Song(query=d.get("query", ""), artist=d.get("artist", ""), title=d.get("title", ""),
+             forced_url=d.get("forced_url") or None)
+    for c in d.get("candidates") or []:
+        s.candidates.append(Candidate(
+            id=c.get("id", ""), title=c.get("title", ""), channel=c.get("channel", ""),
+            duration=c.get("duration"), views=c.get("views"), url=c.get("url", ""),
+            score=float(c.get("score") or 0), notes=list(c.get("notes") or [])))
+    s.chosen = int(d.get("chosen", -1))
+    if not 0 <= s.chosen < len(s.candidates):
+        s.chosen = 0 if s.candidates else -1
+    s.needs_review = bool(d.get("needs_review"))
+    s.error = d.get("error", "")
+    out = d.get("output") or ""
+    s.output = Path(out) if out else None
+    st = d.get("status", "Pendiente")
+    if st == "OK" and not (s.output and s.output.is_file()):
+        st = ""
+    if st.startswith("Ya") and s.output and s.output.is_file():
+        pass
+    elif st not in _ESTADOS_FIJOS:
+        st = ("Revisar" if s.needs_review else "Buscada") if s.current else "Pendiente"
+    s.status = st
+    return s
+
+
+def save_session(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load_session(path: Path) -> Optional[dict]:
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        d["songs"] = [song_from_dict(x) for x in d.get("songs") or []]
+        return d
+    except Exception:
+        return None
+
+
+class KeepAwake:
+    """Impide que el computador se suspenda por inactividad mientras se trabaja.
+    Windows: SetThreadExecutionState (se llama desde el hilo que hace el trabajo).
+    Linux: systemd-inhibit. No evita la suspensión al cerrar la tapa ni por batería baja."""
+
+    def __init__(self) -> None:
+        self._proc: Optional[subprocess.Popen] = None
+        self.ok = False
+
+    def __enter__(self) -> "KeepAwake":
+        try:
+            if IS_WIN:
+                import ctypes
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
+                self.ok = bool(ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000040)
+                               or ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001))
+            elif shutil.which("systemd-inhibit"):
+                self._proc = subprocess.Popen(
+                    ["systemd-inhibit", "--what=sleep:idle", f"--who={APP_NAME}",
+                     "--why=Descargando canciones", "--mode=block", "sleep", "infinity"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.ok = True
+        except Exception:
+            self.ok = False
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        try:
+            if IS_WIN:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            elif self._proc is not None:
+                self._proc.terminate()
+                self._proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def clean_tmp(base: Path) -> None:
+    """Borra lo que quedó a medias de una descarga interrumpida (apagón, suspensión…)."""
+    shutil.rmtree(base / ".urestv_tmp", ignore_errors=True)
 
 
 _URL_RE = re.compile(r"https?://\S+")
