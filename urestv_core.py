@@ -33,7 +33,7 @@ from typing import Callable, Optional
 import urestv_perfiles as perfiles
 
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.3"
+APP_VERSION = "1.4"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
@@ -63,6 +63,27 @@ URLS_FFMPEG = [
 
 class Cancelled(Exception):
     """El usuario pidió detener el trabajo."""
+
+
+class YouTubeBlocked(RuntimeError):
+    """YouTube frenó las descargas desde esta conexión ("confirma que no eres un robot")."""
+
+
+class DiskNotReady(RuntimeError):
+    """La carpeta de destino no responde (disco externo/USB/red desconectado o dormido)."""
+
+
+# Opciones extra para yt-dlp que pone la ventana "Conexión con YouTube":
+#   YTDLP_AUTH  -> usar la sesión de YouTube de un navegador o un archivo cookies.txt
+YTDLP_AUTH: list[str] = []
+
+
+def auth_args(navegador: str = "", archivo: str = "") -> list[str]:
+    if archivo:
+        return ["--cookies", archivo]
+    if navegador:
+        return ["--cookies-from-browser", navegador]
+    return []
 
 
 # --------------------------------------------------------------------------
@@ -128,10 +149,13 @@ def _env() -> dict:
 
 def run_capture(cmd: list[str], timeout: int = 120) -> tuple[int, str, str]:
     """Ejecuta un comando y devuelve (código, salida normal, mensajes de error)."""
-    p = subprocess.run(
-        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=timeout, env=_env(), **_popen_flags(),
-    )
+    try:
+        p = subprocess.run(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=timeout, env=_env(), **_popen_flags(),
+        )
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"YouTube tardó más de {timeout} s en responder (conexión lenta o saturada)") from None
     return (p.returncode, p.stdout.decode("utf-8", errors="replace"),
             p.stderr.decode("utf-8", errors="replace"))
 
@@ -396,7 +420,8 @@ class KeepAwake:
 
 def clean_tmp(base: Path) -> None:
     """Borra lo que quedó a medias de una descarga interrumpida (apagón, suspensión…)."""
-    shutil.rmtree(base / ".urestv_tmp", ignore_errors=True)
+    shutil.rmtree(base / ".urestv_tmp", ignore_errors=True)     # versiones anteriores
+    shutil.rmtree(data_dir() / "tmp", ignore_errors=True)
 
 
 _URL_RE = re.compile(r"https?://\S+")
@@ -518,7 +543,14 @@ def _ytdlp_base(ytdlp: Path) -> list[str]:
     deno = find_tool("deno")
     if deno:
         cmd += ["--js-runtimes", f"deno:{deno}"]
-    return cmd
+    return cmd + YTDLP_AUTH
+
+
+def _raise_ytdlp(text: str, default: str) -> None:
+    msg = _last_error(text) or default
+    if msg.startswith(BLOCKED_MSG):
+        raise YouTubeBlocked(msg)
+    raise RuntimeError(msg)
 
 
 def search_candidates(ytdlp: Path, song: Song, n: int = 6, suffix: str = " Video Oficial") -> None:
@@ -527,7 +559,7 @@ def search_candidates(ytdlp: Path, song: Song, n: int = 6, suffix: str = " Video
         cmd = _ytdlp_base(ytdlp) + ["--dump-single-json", "--no-playlist", song.forced_url]
         rc, out, err = run_capture(cmd, timeout=90)
         if rc != 0 or "{" not in out:
-            raise RuntimeError(_last_error(err + out) or "No pude leer ese enlace")
+            _raise_ytdlp(err + out, "No pude leer ese enlace")
         info = _first_json(out)
         c = Candidate(
             id=info.get("id", ""), title=info.get("title", ""),
@@ -543,7 +575,7 @@ def search_candidates(ytdlp: Path, song: Song, n: int = 6, suffix: str = " Video
     cmd = _ytdlp_base(ytdlp) + ["--dump-single-json", "--flat-playlist", q]
     rc, out, err = run_capture(cmd, timeout=90)
     if rc != 0 or "{" not in out:
-        raise RuntimeError(_last_error(err + out) or "La búsqueda falló")
+        _raise_ytdlp(err + out, "La búsqueda falló")
     data = _first_json(out)
     cands: list[Candidate] = []
     for e in data.get("entries") or []:
@@ -572,7 +604,16 @@ def _first_json(text: str) -> dict:
     return obj
 
 
+BLOCKED_MSG = "YouTube frenó las descargas"
+COOKIE_MSG = "No pude leer la sesión de YouTube del navegador"
+
+
 def _last_error(text: str) -> str:
+    full = text.lower()
+    if "not a bot" in full or "confirm you" in full and "bot" in full or "http error 429" in full:
+        return BLOCKED_MSG + " desde esta conexión (pide confirmar que no eres un robot)"
+    if "could not copy" in full and "cookie" in full or "failed to decrypt" in full or "cookies database" in full:
+        return COOKIE_MSG + " (cierra ese navegador o usa Firefox / archivo cookies.txt)"
     errs = [l for l in text.splitlines() if "ERROR" in l]
     msg = errs[-1] if errs else ""
     msg = re.sub(r"^.*?ERROR:\s*", "", msg).strip()
@@ -582,8 +623,10 @@ def _last_error(text: str) -> str:
         return "Video privado"
     if "not available" in low or "unavailable" in low:
         return "Video no disponible (puede estar bloqueado por derechos)"
-    if "sign in" in low or "confirm your age" in low:
-        return "YouTube pide iniciar sesión (restricción de edad)"
+    if "confirm your age" in low or "age-restricted" in low or "inappropriate for some users" in low:
+        return "Video con restricción de edad (necesita la sesión de YouTube)"
+    if "sign in" in low:
+        return "YouTube pide iniciar sesión"
     if "unable to download" in low or "urlopen" in low or "getaddrinfo" in low or "network" in low:
         return "Sin conexión a internet"
     return msg[:200]
@@ -666,8 +709,10 @@ def process_song(
     c = song.current
     if c is None:
         raise RuntimeError("No hay video elegido")
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    tmp_root = dest_dir.parent / ".urestv_tmp"
+    check_dest(dest_dir)
+    # El trabajo pesado se hace en el disco del computador (no en el disco del canal),
+    # así un disco externo lento o que se duerme no daña la conversión.
+    tmp_root = local_tmp()
     work = tmp_root / c.id
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True, exist_ok=True)
@@ -702,7 +747,7 @@ def process_song(
         on_progress("Buscando el video…", 0.0)
         rc, tail = _run_streaming(cmd, on_dl, cancel)
         if rc != 0:
-            raise RuntimeError(_last_error("\n".join(tail)) or "La descarga falló")
+            _raise_ytdlp("\n".join(tail), "La descarga falló")
         parts = [p for p in work.iterdir()
                  if p.is_file() and not p.name.endswith((".part", ".ytdl", ".temp"))]
         if not parts:
@@ -721,8 +766,9 @@ def process_song(
         ffmpeg_convert(ffmpeg, src, out_tmp, conv, is_video, float(c.duration or 0),
                        cancel, on_progress, base=0.5, span=0.5)
 
-        # ---- 3) mover al pack (reemplazo atómico) --------------------------
-        os.replace(out_tmp, final)
+        # ---- 3) mover al pack -----------------------------------------------
+        on_progress("Guardando en la carpeta…", 1.0)
+        place_file(out_tmp, final)
         on_progress("Listo", 1.0)
         return final
     finally:
@@ -789,6 +835,48 @@ def convert_local(
         tmp.unlink(missing_ok=True)
     on_progress("Listo", 1.0)
     return final
+
+
+def local_tmp() -> Path:
+    p = data_dir() / "tmp"
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _disk_error(e: OSError, where: Path) -> DiskNotReady:
+    drive = where.drive or where.anchor or str(where)
+    return DiskNotReady(f"La carpeta {drive} no responde ({e.strerror or e}). "
+                        "¿El disco externo o USB se desconectó o se durmió?")
+
+
+def check_dest(dest_dir: Path) -> None:
+    """Comprueba que la carpeta del pack existe y responde; si no, lanza DiskNotReady."""
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        os.listdir(dest_dir)
+    except OSError as e:
+        raise _disk_error(e, dest_dir) from None
+
+
+def place_file(src: Path, final: Path) -> None:
+    """Copia el archivo terminado a la carpeta del pack sin dejar archivos a medias:
+    primero a un nombre temporal y al final se renombra."""
+    part = final.with_name(f".{final.stem}.urestv_part")
+    try:
+        try:
+            os.replace(src, final)          # mismo disco: instantáneo
+            return
+        except OSError as e:
+            if getattr(e, "errno", None) != 18 and getattr(e, "winerror", None) != 17:
+                raise                       # 18 / WinError 17 = discos distintos -> copiar
+        shutil.copyfile(src, part)
+        os.replace(part, final)
+    except OSError as e:
+        try:
+            part.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise _disk_error(e, final) from None
 
 
 def write_report(pack: str, songs: list[Song]) -> Path:

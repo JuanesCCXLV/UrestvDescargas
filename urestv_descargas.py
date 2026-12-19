@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 import webbrowser
 from concurrent.futures import ThreadPoolExecutor
@@ -99,6 +100,8 @@ class App:
         self.last_report: Path | None = None
         self.sel_index = -1
         self._autoupdated = False
+        self.stop_reason = ""          # "bloqueo" | "disco" | "" (por qué se detuvo solo)
+        self._apply_yt_cfg()
 
         root.title(f"{core.APP_NAME} {core.APP_VERSION}")
         root.geometry(self.cfg.get("geometry", "1240x780"))
@@ -133,10 +136,12 @@ class App:
         top.columnconfigure(0, weight=1)
         self.lbl_tools = ttk.Label(top, text="Revisando herramientas…", style="Hint.TLabel")
         self.lbl_tools.grid(row=0, column=0, sticky="w")
+        self.btn_yt = ttk.Button(top, text="Conexión con YouTube…", command=self.open_yt_cfg)
+        self.btn_yt.grid(row=0, column=1, sticky="e", padx=(0, 6))
         self.btn_conv = ttk.Button(top, text="Revisar / convertir videos…", command=self.open_convert)
-        self.btn_conv.grid(row=0, column=1, sticky="e", padx=(0, 6))
+        self.btn_conv.grid(row=0, column=2, sticky="e", padx=(0, 6))
         self.btn_tools = ttk.Button(top, text="Actualizar herramientas", command=self.update_tools)
-        self.btn_tools.grid(row=0, column=2, sticky="e")
+        self.btn_tools.grid(row=0, column=3, sticky="e")
 
         # ---- pestañas: Descargar / Registro / Estadísticas -----------------
         self.nb = ttk.Notebook(r)
@@ -395,6 +400,22 @@ class App:
             self._upd_perfil()
             self.log("Formato de video: " + PERF.nombre_modo(self.cfg))
 
+    def _apply_yt_cfg(self) -> None:
+        core.YTDLP_AUTH = core.auth_args(self.cfg.get("yt_navegador", ""), self.cfg.get("yt_cookies", ""))
+
+    def open_yt_cfg(self) -> None:
+        if self.busy:
+            return
+        d = YouTubeDialog(self.root, self.cfg, lambda: self.ytdlp)
+        self.root.wait_window(d)
+        if d.result is not None:
+            self.cfg.update(d.result)
+            self._apply_yt_cfg()
+            self.save_state()
+            how = (f"archivo {Path(self.cfg['yt_cookies']).name}" if self.cfg.get("yt_cookies")
+                   else self.cfg.get("yt_navegador") or "sin sesión")
+            self.log(f"Conexión con YouTube: {how} · pausa entre canciones {self.cfg.get('pausa', 5)} s")
+
     def open_convert(self) -> None:
         if self.busy:
             return
@@ -435,7 +456,7 @@ class App:
     def set_busy(self, busy: bool) -> None:
         self.busy = busy
         st = "disabled" if busy else "normal"
-        for b in (self.btn_search, self.btn_dl, self.btn_tools, self.btn_conv, self.btn_perfil):
+        for b in (self.btn_search, self.btn_dl, self.btn_tools, self.btn_conv, self.btn_perfil, self.btn_yt):
             b.configure(state=st)
         self.btn_stop.configure(state="normal" if busy else "disabled")
         if not busy and self.sel_index >= 0:
@@ -631,12 +652,23 @@ class App:
             return
         if not self.ensure_tools(need_ffmpeg=False):
             return
-        revisadas = sum(1 for x in self.songs if x.current is not None and x.status != "OK"
-                        and not x.status.startswith("Ya"))
-        if revisadas and not messagebox.askyesno(
-                core.APP_NAME, f"Ya hay {revisadas} canciones buscadas y sin descargar en la tabla.\n"
-                "Si buscas de nuevo se pierden los videos que elegiste en la revisión.\n\n¿Buscar de nuevo?"):
+        # Las canciones que ya se buscaron (y quizá se revisaron) conservan su video elegido:
+        # solo se buscan las nuevas y las que fallaron (por ejemplo por un bloqueo de YouTube).
+        previas = {x.key: x for x in self.songs if x.current is not None}
+        nuevas_claves = {x.key for x in songs}
+        perdidas = sum(1 for k, x in previas.items() if k not in nuevas_claves
+                       and x.status != "OK" and not x.status.startswith("Ya"))
+        if perdidas and not messagebox.askyesno(
+                core.APP_NAME, f"{perdidas} canciones ya buscadas y sin descargar ya no están en la lista "
+                "y se quitarán de la tabla.\n\n¿Seguir?"):
             return
+        conservadas = 0
+        for x in songs:
+            p = previas.get(x.key)
+            if p is not None and not x.forced_url:
+                x.candidates, x.chosen, x.needs_review = p.candidates, p.chosen, p.needs_review
+                x.status = "Revisar" if p.status == "Revisar" else "Buscada"
+                conservadas += 1
         # Lo que ya está en la carpeta del pack no se vuelve a buscar.
         if not self.var_redo.get():
             ext = ".mp4" if self.var_fmt.get() == "video" else ".mp3"
@@ -654,16 +686,19 @@ class App:
             self.log(f"{len(ya)} de {len(songs)} canciones ya aparecen en el registro (columna «En el registro»).")
         for w in warns:
             self.log(w)
+        if conservadas:
+            self.log(f"{conservadas} canciones conservan el video que ya tenían elegido; solo se buscan las demás.")
         self.cancel.clear()
         self.set_busy(True)
         total = len(songs)
         self.set_progress(f"Buscando 0 de {total}", 0)
-        done = {"n": 0}
+        done = {"n": 0, "bloq": 0}
         lock = threading.Lock()
+        self.stop_reason = ""
 
         def one(i: int) -> None:
             s = self.songs[i]
-            if s.status.startswith("Ya"):
+            if s.status.startswith("Ya") or (s.current is not None and s.status in ("Buscada", "Revisar")):
                 pass
             elif self.cancel.is_set():
                 s.status = "Detenida"
@@ -673,6 +708,15 @@ class App:
                 try:
                     core.search_candidates(self.ytdlp, s)
                     s.status = "Revisar" if s.needs_review else "Buscada"
+                    with lock:
+                        done["bloq"] = 0
+                except core.YouTubeBlocked as e:
+                    s.status, s.error = "Pendiente", str(e)
+                    with lock:
+                        done["bloq"] += 1
+                        if done["bloq"] >= 4 and not self.cancel.is_set():
+                            self.stop_reason = "bloqueo"
+                            self.cancel.set()
                 except Exception as e:
                     s.status, s.error = "No encontrada", str(e)
             with lock:
@@ -758,16 +802,46 @@ class App:
             pass
         self.save_session()
         awake = core.KeepAwake()
+        self.stop_reason = ""
+        pausa = max(0, int(self.cfg.get("pausa", 5) or 0))
+
+        def esperar(seg: float) -> None:
+            fin = time.time() + seg
+            while time.time() < fin and not self.cancel.is_set():
+                time.sleep(0.5)
+
+        def disco_listo(texto: str) -> bool:
+            """Si la carpeta no responde, espera hasta 3 minutos a que vuelva."""
+            for k in range(36):
+                try:
+                    core.check_dest(dest)
+                    return True
+                except core.DiskNotReady:
+                    if self.cancel.is_set():
+                        return False
+                    self.q.put(("prog", f"{texto}: esperando la carpeta {dest.drive or dest}… ({k * 5} s)", None))
+                    esperar(5)
+            return False
 
         def work():
             with awake:
                 if not awake.ok:
                     self.q.put(("log", "Aviso: no pude impedir que el PC se suspenda; revisa las opciones de energía."))
+                bloqueos = 0
+                bajo_algo = False
                 for n, i in enumerate(todo):
                     if self.cancel.is_set():
                         break
                     s = self.songs[i]
                     final = dest / f"{s.filename}{ext}"
+                    if not disco_listo(f"{n + 1} de {total}"):
+                        if not self.cancel.is_set():
+                            self.stop_reason = "disco"
+                        break
+                    if bajo_algo and pausa:
+                        self.q.put(("prog", f"{n + 1} de {total}: pausa de {pausa} s", n / total))
+                        esperar(pausa)
+                    bajo_algo = False
 
                     def on_prog(text: str, frac: float, i=i, n=n, s=s):
                         s.status = text
@@ -787,15 +861,29 @@ class App:
                                 s.status, s.output = f"Ya en {prev['pack']}: copiada", final
                                 self._anotar(s, pack, fmt_key, genero)
                             else:
+                                bajo_algo = True
                                 s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel,
                                                              on_prog, video_args=vargs)
                                 s.status, s.error = "OK", ""
+                                bloqueos = 0
                                 self.lib.add(s, pack, fmt_key)
                                 self._anotar(s, pack, fmt_key, genero)
                     except core.Cancelled:
                         s.status = "Detenida"
                         self.q.put(("row", i))
                         break
+                    except core.YouTubeBlocked as e:
+                        s.status, s.error = "Error", str(e)
+                        self.q.put(("log", f"✖ {s.query}: {e}"))
+                        bloqueos += 1
+                        if bloqueos >= 3:
+                            self.stop_reason = "bloqueo"
+                            self.q.put(("row", i))
+                            break
+                        esperar(30)          # a veces es momentáneo
+                    except core.DiskNotReady as e:
+                        s.status, s.error = "Error", str(e)
+                        self.q.put(("log", f"✖ {s.query}: {e}"))
                     except Exception as e:
                         s.status, s.error = "Error", str(e)
                         self.q.put(("log", f"✖ {s.query}: {e}"))
@@ -889,6 +977,8 @@ class App:
             n_ok = sum(1 for s in self.songs if s.status == "Buscada")
             self.set_progress(f"{n_ok} seguras · {n_rev} por revisar · {n_bad} sin resultado", 1)
             self.log(f"Búsqueda lista: {n_ok} seguras, {n_rev} por revisar (⚠), {n_bad} sin resultado.")
+            if self.stop_reason == "bloqueo":
+                self._aviso_bloqueo("La búsqueda se detuvo")
             first = next((i for i, s in enumerate(self.songs) if s.status == "Revisar"), None)
             if first is not None:
                 self.tree.selection_set(str(first))
@@ -902,15 +992,41 @@ class App:
             ok = sum(1 for s in self.songs if s.status == "OK")
             skip = sum(1 for s in self.songs if s.status.startswith("Ya"))
             bad = sum(1 for s in self.songs if s.status in ("Error", "No encontrada"))
-            stopped = self.cancel.is_set()
+            stopped = self.cancel.is_set() or bool(self.stop_reason)
             self.set_progress(("Detenido. " if stopped else "Listo. ") + f"{ok} nuevas · {skip} ya estaban · {bad} con error",
                               None if stopped else 1)
             if rp:
                 self.last_report = rp
                 self.btn_report.configure(state="normal")
-            if not stopped:
+            if self.stop_reason == "bloqueo":
+                self._aviso_bloqueo(f"La descarga se detuvo ({ok} nuevas)")
+            elif self.stop_reason == "disco":
+                messagebox.showwarning(
+                    core.APP_NAME,
+                    f"La descarga se detuvo ({ok} nuevas): la carpeta\n{self.dest_dir()}\nno respondió en 3 minutos.\n\n"
+                    "Suele pasar cuando el disco es externo o USB y se desconectó o Windows lo durmió "
+                    "(el error «WinError 21: el dispositivo no está listo»).\n\n"
+                    "• Revisa el cable / que el disco aparezca en «Este equipo».\n"
+                    "• Para dejarlo toda la noche, usa una carpeta del disco interno (C:) o desactiva "
+                    "«Suspensión selectiva de USB» en las opciones de energía.\n\n"
+                    "Lo descargado quedó guardado; al pulsar «4. Descargar» sigue con lo que falta.")
+            elif not stopped:
                 messagebox.showinfo(core.APP_NAME, f"Terminé.\n\n✔ Descargadas: {ok}\n● Ya estaban: {skip}\n"
                                     f"✖ Con problemas: {bad}\n\nCarpeta: {self.dest_dir()}")
+
+    def _aviso_bloqueo(self, que: str) -> None:
+        con = bool(self.cfg.get("yt_navegador") or self.cfg.get("yt_cookies"))
+        messagebox.showwarning(
+            core.APP_NAME,
+            f"{que}: YouTube frenó las descargas desde esta conexión a internet "
+            "(pide «confirmar que no eres un robot»). Pasa cuando se bajan muchos videos seguidos "
+            "o desde varios PC con el mismo internet.\n\n"
+            "Qué hacer:\n"
+            + ("" if con else "• En «Conexión con YouTube…» elige el navegador donde tienes YouTube abierto "
+               "con tu cuenta (mejor Firefox) y pulsa «Probar».\n")
+            + "• Espera 1 o 2 horas antes de seguir, y no descargues en dos PC a la vez.\n"
+              "• Sube la pausa entre canciones (por ejemplo a 15 s).\n\n"
+              "Las canciones pendientes y lo que elegiste quedan guardados; pulsa «4. Descargar» para seguir.")
 
     # ----------------------------------------------------------------- salir
     def save_state(self) -> None:
@@ -931,6 +1047,102 @@ class App:
         except Exception:
             pass
         self.root.destroy()
+
+
+class YouTubeDialog(tk.Toplevel):
+    """Usar la sesión de YouTube de un navegador (o un archivo cookies.txt) y la pausa entre canciones."""
+    NAVEGADORES = [("Ninguno (sin sesión)", ""), ("Firefox (recomendado)", "firefox"), ("Microsoft Edge", "edge"),
+                   ("Google Chrome", "chrome"), ("Brave", "brave"), ("Opera", "opera")]
+
+    def __init__(self, parent: tk.Misc, cfg: dict, get_ytdlp):
+        super().__init__(parent)
+        self.title("Conexión con YouTube")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.result = None
+        self.get_ytdlp = get_ytdlp
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, wraplength=520, justify="left", text=(
+            "Si YouTube responde «confirma que no eres un robot», el programa puede usar tu sesión de "
+            "YouTube del navegador. Abre YouTube en ese navegador, inicia sesión con una cuenta "
+            "(mejor una cuenta solo para esto), y elige el navegador aquí.")).grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text="Usar la sesión de:").grid(row=1, column=0, sticky="w", pady=(10, 0))
+        nombres = [n for n, _ in self.NAVEGADORES]
+        actual = next((n for n, v in self.NAVEGADORES if v == cfg.get("yt_navegador", "")), nombres[0])
+        self.var_nav = tk.StringVar(value=actual)
+        ttk.Combobox(f, textvariable=self.var_nav, values=nombres, state="readonly", width=26).grid(
+            row=1, column=1, sticky="w", pady=(10, 0))
+        ttk.Label(f, style="Hint.TLabel", wraplength=520, justify="left", text=(
+            "Chrome, Edge y Brave deben estar CERRADOS mientras se descarga (y aun así a veces Windows no "
+            "deja leer su sesión). Firefox funciona aunque esté abierto.")).grid(row=2, column=0, columnspan=3, sticky="w")
+        ttk.Label(f, text="O un archivo cookies.txt:").grid(row=3, column=0, sticky="w", pady=(10, 0))
+        self.var_file = tk.StringVar(value=cfg.get("yt_cookies", ""))
+        ttk.Entry(f, textvariable=self.var_file, width=40).grid(row=3, column=1, sticky="w", pady=(10, 0))
+        ttk.Button(f, text="…", width=3, command=self._pick).grid(row=3, column=2, padx=(4, 0), pady=(10, 0))
+        ttk.Label(f, text="Pausa entre canciones (s):").grid(row=4, column=0, sticky="w", pady=(10, 0))
+        self.var_pausa = tk.StringVar(value=str(cfg.get("pausa", 5)))
+        ttk.Spinbox(f, from_=0, to=120, textvariable=self.var_pausa, width=6).grid(row=4, column=1, sticky="w", pady=(10, 0))
+        ttk.Label(f, style="Hint.TLabel", text="Más pausa = YouTube frena menos (5 a 15 s está bien).").grid(
+            row=5, column=0, columnspan=3, sticky="w")
+        self.lbl = ttk.Label(f, text="", wraplength=520, justify="left")
+        self.lbl.grid(row=6, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        bot = ttk.Frame(f)
+        bot.grid(row=7, column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(bot, text="Probar", command=self._probar).pack(side="left")
+        ttk.Button(bot, text="Guardar", style="Accent.TButton", command=self._guardar).pack(side="left", padx=8)
+        ttk.Button(bot, text="Cancelar", command=self.destroy).pack(side="left")
+        self.grab_set()
+
+    def _valores(self) -> dict:
+        nav = dict(self.NAVEGADORES).get(self.var_nav.get(), "")
+        try:
+            pausa = max(0, min(120, int(self.var_pausa.get())))
+        except ValueError:
+            pausa = 5
+        return {"yt_navegador": nav, "yt_cookies": self.var_file.get().strip(), "pausa": pausa}
+
+    def _pick(self) -> None:
+        p = filedialog.askopenfilename(parent=self, title="Archivo cookies.txt",
+                                       filetypes=[("Texto", "*.txt"), ("Todos", "*.*")])
+        if p:
+            self.var_file.set(os.path.normpath(p))
+
+    def _probar(self) -> None:
+        yt = self.get_ytdlp()
+        if not yt:
+            self.lbl.configure(text="Falta yt-dlp.")
+            return
+        v = self._valores()
+        self.lbl.configure(text="Probando…", foreground="")
+        auth = core.auth_args(v["yt_navegador"], v["yt_cookies"])
+
+        def work():
+            viejo = core.YTDLP_AUTH
+            try:
+                core.YTDLP_AUTH = auth
+                cmd = core._ytdlp_base(yt) + ["--simulate", "--no-playlist", "-f", core.YTDLP_FORMAT_VIDEO,
+                                              "https://www.youtube.com/watch?v=jNQXAC9IVRw"]
+                rc, out, err = core.run_capture(cmd, timeout=120)
+                txt, ok = ("✔ Funciona: YouTube deja descargar.", True) if rc == 0 else \
+                    ("✖ " + (core._last_error(err + out) or "No funcionó"), False)
+            except Exception as e:
+                txt, ok = f"✖ {e}", False
+            finally:
+                core.YTDLP_AUTH = viejo
+            try:
+                self.after(0, lambda: self.lbl.configure(text=txt, foreground="#1b7f3b" if ok else "#b3261e"))
+            except tk.TclError:
+                pass
+        threading.Thread(target=work, daemon=True).start()
+
+    def _guardar(self) -> None:
+        v = self._valores()
+        if v["yt_cookies"] and not Path(v["yt_cookies"]).is_file():
+            messagebox.showwarning("Conexión con YouTube", "No encuentro ese archivo cookies.txt.", parent=self)
+            return
+        self.result = v
+        self.destroy()
 
 
 def main() -> None:

@@ -23,6 +23,27 @@ negras si el original no es 16:9. Se puede cambiar en **Formato…** (ver más a
 Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
 aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
 
+## Bloqueos de YouTube y discos que se desconectan (versión 1.4)
+
+- **«YouTube frenó las descargas…»** (antes salía, mal traducido, como «YouTube pide iniciar
+  sesión»): YouTube pide «confirmar que no eres un robot» cuando se bajan muchos videos seguidos o
+  desde varios PC con el mismo internet. Ahora el programa **se detiene solo después de 3 bloqueos
+  seguidos** (antes seguía y marcaba error en todas) y explica qué hacer. Lo pendiente queda guardado.
+- **Conexión con YouTube…** (botón de arriba):
+  - *Usar la sesión de*: el programa usa la sesión de YouTube de ese navegador, y con eso YouTube
+    casi no frena. Recomendado **Firefox** (funciona aunque esté abierto). Chrome/Edge/Brave deben
+    estar cerrados y aun así a veces Windows no deja leer su sesión.
+  - *Archivo cookies.txt*: alternativa si el navegador no funciona.
+  - *Pausa entre canciones*: segundos de espera entre descargas (por defecto 5).
+  - **Probar**: comprueba en el momento si YouTube deja descargar.
+- **«[WinError 21] El dispositivo no está listo»**: la carpeta del pack (por ejemplo `D:\MUSICA`)
+  dejó de responder: disco externo/USB desconectado o dormido. Ahora la conversión se hace en el
+  disco del PC y solo al final se copia al pack; si la carpeta no responde, el programa **espera
+  hasta 3 minutos** a que vuelva y, si no vuelve, se detiene con un aviso en vez de fallar todas.
+- **Buscar otra vez no borra lo elegido**: las canciones ya buscadas conservan su video; solo se
+  buscan las nuevas y las que fallaron.
+- Si YouTube tarda mucho en responder, el error sale en español.
+
 ## Listas grandes y apagones (versión 1.3)
 
 - **La revisión ya no se pierde.** La lista buscada, con el video elegido para cada canción
