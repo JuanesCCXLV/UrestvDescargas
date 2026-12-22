@@ -23,6 +23,27 @@ negras si el original no es 16:9. Se puede cambiar en **Formato…** (ver más a
 Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
 aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
 
+## Conversión con tarjeta de video y tiempo restante (versión 1.6)
+
+**Tarjeta de video (GPU).** Si el PC tiene una tarjeta **NVIDIA** (GTX 10xx, RTX…), el programa
+la usa para convertir los videos con su chip de compresión (NVENC). Es varias veces más rápido
+que con el procesador y deja el PC libre para otras cosas. El formato final es el mismo
+(H.264 High 4.1, 1080p, 30 fps, AAC), así que AutoPowerTV y vMix lo leen igual.
+
+- Al abrir, en la línea de **Herramientas** aparece `GPU NVIDIA ✔ (conversión rápida)` o
+  `GPU: no (convierte con el procesador)`.
+- Durante la descarga, el estado dice **Convirtiendo con GPU 45%** cuando la está usando.
+- Si la tarjeta falla con algún video, ese video se repite solo con el procesador. Tras 3 fallos
+  seguidos, el programa deja de intentar con la GPU hasta que se vuelva a abrir.
+- Sin tarjeta NVIDIA (o con una AMD/Intel) todo sigue igual que antes, con el procesador.
+- Para desactivarla a mano: en `config.json` pon `"usar_gpu": false`.
+
+**Tiempo restante.** La barra de avance muestra cuánto falta y a qué hora termina, por ejemplo
+`43 de 1000: Convirtiendo con GPU 22%  ·  faltan ≈ 5 h 10 min (termina hoy 23:40)`.
+Se calcula con el promedio de las últimas 15 canciones bajadas, así que se ajusta solo si la
+conexión o el PC van más rápido o más lento. Si muchas canciones de la lista ya existen y se
+saltan, terminará antes de lo que dice.
+
 ## Listas de trabajo con casillas (versión 1.5)
 
 Se puede pegar o abrir la lista tal como la llenan a mano, por ejemplo:

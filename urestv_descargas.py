@@ -82,6 +82,8 @@ class App:
         self.root = root
         self.q: queue.Queue = queue.Queue()
         self.cfg = load_cfg()
+        core.USAR_GPU = bool(self.cfg.get("usar_gpu", True))
+        self.gpu = None
         self.lib = core.Library()
         self.reg = R.Registro()
         self.reg_cache: dict[str, str] = {}
@@ -593,6 +595,8 @@ class App:
             found = {n: core.find_tool(n) for n in ("yt-dlp", "ffmpeg", "deno")}
             ver = core.tool_version(found["yt-dlp"]) if found["yt-dlp"] else ""
             self.q.put(("tools", found, ver))
+            if found["ffmpeg"] and core.USAR_GPU:
+                self.q.put(("gpu", core.nvenc_disponible(found["ffmpeg"]), ver))
         threading.Thread(target=work, daemon=True).start()
 
     def _tools_label(self, ver: str = "") -> None:
@@ -602,7 +606,9 @@ class App:
         extra = f" {ver}" if ver else ""
         self.lbl_tools.configure(
             text=f"Herramientas →  yt-dlp {mark(self.ytdlp, extra)}   ·   ffmpeg {mark(self.ffmpeg)}   ·   "
-                 f"Deno {mark(self.deno)}" + (f"   (yt-dlp tiene {age} días)" if age and age > 30 else ""))
+                 f"Deno {mark(self.deno)}" + (f"   (yt-dlp tiene {age} días)" if age and age > 30 else "")
+            + ("   ·   GPU NVIDIA ✔ (conversión rápida)" if self.gpu
+               else "   ·   GPU: no (convierte con el procesador)" if self.gpu is False else ""))
 
     def _install(self, names: list[str], then=None) -> None:
         """Instala/actualiza herramientas en segundo plano."""
@@ -829,6 +835,20 @@ class App:
                     self.q.put(("log", "Aviso: no pude impedir que el PC se suspenda; revisa las opciones de energía."))
                 bloqueos = 0
                 bajo_algo = False
+                duraciones: list[float] = []      # segundos de las últimas canciones bajadas
+                t_item = time.time()
+
+                def eta(n_hechas: int) -> str:
+                    """Tiempo que falta, con el promedio de las últimas 15 canciones bajadas."""
+                    faltan = total - n_hechas
+                    if faltan <= 0:
+                        return ""
+                    if not duraciones:
+                        return "  ·  calculando tiempo…"
+                    rec = duraciones[-15:]
+                    seg = sum(rec) / len(rec) * faltan
+                    return f"  ·  faltan {core.tiempo_restante(seg)} ({core.hora_fin(seg)})"
+
                 for n, i in enumerate(todo):
                     if self.cancel.is_set():
                         break
@@ -838,15 +858,18 @@ class App:
                         if not self.cancel.is_set():
                             self.stop_reason = "disco"
                         break
+                    t_item = time.time()          # la pausa entre canciones también cuenta
                     if bajo_algo and pausa:
-                        self.q.put(("prog", f"{n + 1} de {total}: pausa de {pausa} s", n / total))
+                        self.q.put(("prog", f"{n + 1} de {total}: pausa de {pausa} s{eta(n)}", n / total))
                         esperar(pausa)
                     bajo_algo = False
 
-                    def on_prog(text: str, frac: float, i=i, n=n, s=s):
+                    texto_eta = eta(n)
+
+                    def on_prog(text: str, frac: float, i=i, n=n, s=s, texto_eta=texto_eta):
                         s.status = text
                         self.q.put(("row", i))
-                        self.q.put(("prog", f"{n + 1} de {total}: {text}", (n + frac) / total))
+                        self.q.put(("prog", f"{n + 1} de {total}: {text}{texto_eta}", (n + frac) / total))
 
                     try:
                         if final.is_file() and not redo:
@@ -865,6 +888,7 @@ class App:
                                 s.output = core.process_song(s, self.ytdlp, self.ffmpeg, dest, fmt, self.cancel,
                                                              on_prog, video_args=vargs)
                                 s.status, s.error = "OK", ""
+                                duraciones.append(time.time() - t_item)
                                 bloqueos = 0
                                 self.lib.add(s, pack, fmt_key)
                                 self._anotar(s, pack, fmt_key, genero)
@@ -889,7 +913,7 @@ class App:
                         self.q.put(("log", f"✖ {s.query}: {e}"))
                     self.q.put(("row", i))
                     self.q.put(("session",))
-                    self.q.put(("prog", f"{n + 1} de {total}", (n + 1) / total))
+                    self.q.put(("prog", f"{n + 1} de {total}{eta(n + 1)}", (n + 1) / total))
                 try:
                     rp = core.write_report(pack, self.songs)
                 except Exception:
@@ -939,6 +963,11 @@ class App:
         elif k == "idle":
             self.set_busy(False)
             self.set_progress("", 0)
+        elif k == "gpu":
+            self.gpu = m[1]
+            self._tools_label(m[2])
+            if self.gpu:
+                self.log("Tarjeta NVIDIA detectada: los videos se convierten con la GPU (más rápido).")
         elif k == "tools":
             found, ver = m[1], m[2]
             self.ytdlp, self.ffmpeg, self.deno = found["yt-dlp"], found["ffmpeg"], found["deno"]
