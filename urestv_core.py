@@ -33,7 +33,7 @@ from typing import Callable, Optional
 import urestv_perfiles as perfiles
 
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.5"
+APP_VERSION = "1.6"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
@@ -840,12 +840,99 @@ def process_song(
             pass
 
 
+# --------------------------------------------------------------------------
+# Conversión con la tarjeta de video (NVIDIA NVENC)
+# --------------------------------------------------------------------------
+# Las tarjetas NVIDIA (GTX 10xx en adelante, RTX...) tienen un chip dedicado a
+# comprimir video. Si el PC tiene una, ffmpeg convierte varias veces más rápido
+# y casi sin usar el procesador. Si no hay tarjeta, o algo falla, el programa
+# vuelve solo a convertir con el procesador (libx264), como siempre.
+USAR_GPU = True                 # la ventana lo cambia según la configuración guardada
+_GPU_CACHE: dict[str, bool] = {}
+_GPU_LOCK = threading.Lock()
+_gpu_fallos = 0                 # fallos seguidos; con 3 se deja de intentar en esta sesión
+NVENC_PRESETS = {"ultrafast": "p1", "superfast": "p2", "veryfast": "p3", "faster": "p4",
+                 "fast": "p5", "medium": "p6", "slow": "p7", "slower": "p7", "veryslow": "p7"}
+
+
+def nvenc_disponible(ffmpeg: Optional[Path]) -> bool:
+    """Prueba (una vez por sesión) si ffmpeg puede comprimir con una tarjeta NVIDIA."""
+    if not ffmpeg:
+        return False
+    key = str(ffmpeg)
+    with _GPU_LOCK:
+        if key in _GPU_CACHE:
+            return _GPU_CACHE[key]
+        ok = False
+        try:
+            rc, _out, _err = run_capture(
+                [key, "-hide_banner", "-nostdin", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "color=black:s=640x360:r=30:d=0.5",
+                 "-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+                 "-profile:v", "high", "-pix_fmt", "yuv420p", "-f", "null", "-"], timeout=40)
+            ok = rc == 0
+        except Exception:
+            ok = False
+        _GPU_CACHE[key] = ok
+        return ok
+
+
+def a_nvenc(conv: list[str]) -> Optional[list[str]]:
+    """Traduce opciones de libx264 a NVENC. Devuelve None si no usan libx264."""
+    if not any(conv[k] in ("-c:v", "-vcodec", "-codec:v") and k + 1 < len(conv) and conv[k + 1] == "libx264"
+               for k in range(len(conv))):
+        return None
+    sacar = {"-tune", "-x264-params", "-x264opts", "-keyint_min"}   # solo existen en libx264
+    out: list[str] = []
+    k = 0
+    while k < len(conv):
+        a = conv[k]
+        v = conv[k + 1] if k + 1 < len(conv) else None
+        if a in ("-c:v", "-vcodec", "-codec:v") and v == "libx264":
+            out += [a, "h264_nvenc"]; k += 2; continue
+        if a == "-preset" and v is not None:
+            out += ["-preset", NVENC_PRESETS.get(v, "p5")]; k += 2; continue
+        if a == "-crf" and v is not None:
+            try:
+                cq = min(51, int(float(v)) + 1)   # a igual número NVENC sale un poco más pesado
+            except ValueError:
+                cq = 21
+            out += ["-rc", "vbr", "-cq", str(cq), "-b:v", "0", "-spatial-aq", "1"]; k += 2; continue
+        if a in sacar and v is not None:
+            k += 2; continue
+        out.append(a); k += 1
+    return out
+
+
 def ffmpeg_convert(
     ffmpeg: Path, src: Path, out: Path, conv: list[str], is_video: bool, total_s: float,
     cancel: threading.Event, on_progress: Callable[[str, float], None],
     base: float = 0.0, span: float = 1.0,
 ) -> None:
-    """Convierte src -> out con las opciones conv, avisando el avance (base..base+span)."""
+    """Convierte src -> out con las opciones conv, avisando el avance (base..base+span).
+    Si hay tarjeta NVIDIA la usa; si falla, repite con el procesador."""
+    global _gpu_fallos
+    if is_video and USAR_GPU and _gpu_fallos < 3:
+        alt = a_nvenc(conv)
+        if alt is not None and nvenc_disponible(ffmpeg):
+            try:
+                _ffmpeg_run(ffmpeg, src, out, alt, is_video, total_s, cancel, on_progress,
+                            base, span, "Convirtiendo con GPU")
+                _gpu_fallos = 0
+                return
+            except Cancelled:
+                raise
+            except RuntimeError:
+                _gpu_fallos += 1
+                on_progress("La GPU falló; convirtiendo con el procesador…", base)
+    _ffmpeg_run(ffmpeg, src, out, conv, is_video, total_s, cancel, on_progress, base, span, "Convirtiendo")
+
+
+def _ffmpeg_run(
+    ffmpeg: Path, src: Path, out: Path, conv: list[str], is_video: bool, total_s: float,
+    cancel: threading.Event, on_progress: Callable[[str, float], None],
+    base: float, span: float, etiqueta: str,
+) -> None:
     cmd = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-i", str(src)]
     if is_video:
         cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
@@ -863,13 +950,40 @@ def ffmpeg_convert(
                 return
             if total["s"] > 0 and t >= 0:
                 f = min(1.0, t / total["s"])
-                on_progress(f"Convirtiendo {f * 100:.0f}%", base + span * f)
+                on_progress(f"{etiqueta} {f * 100:.0f}%", base + span * f)
 
-    on_progress("Convirtiendo…", base)
+    on_progress(f"{etiqueta}…", base)
     rc, tail = _run_streaming(cmd, on_ff, cancel)
     if rc != 0 or not out.is_file() or out.stat().st_size == 0:
         last = next((l for l in reversed(tail) if l and "=" not in l[:20]), "")
         raise RuntimeError(f"ffmpeg no pudo convertir: {last[:160]}")
+
+
+def tiempo_restante(seg: float) -> str:
+    """Texto corto: «≈ 2 d 14 h», «≈ 3 h 20 min», «≈ 12 min»."""
+    seg = max(0, int(seg))
+    d, r = divmod(seg, 86400)
+    h, r = divmod(r, 3600)
+    m = r // 60
+    if d:
+        return f"≈ {d} d {h} h"
+    if h:
+        return f"≈ {h} h {m} min"
+    return f"≈ {max(1, m)} min"
+
+
+def hora_fin(seg: float) -> str:
+    """«termina hoy 21:40», «termina mañana 08:10» o «termina vie 25 08:20»."""
+    import datetime as _dt
+    fin = _dt.datetime.now() + _dt.timedelta(seconds=max(0, seg))
+    hoy = _dt.date.today()
+    hora = fin.strftime("%H:%M")
+    if fin.date() == hoy:
+        return f"termina hoy {hora}"
+    if fin.date() == hoy + _dt.timedelta(days=1):
+        return f"termina mañana {hora}"
+    dias = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+    return f"termina {dias[fin.weekday()]} {fin.day} {hora}"
 
 
 def revisar_archivo(ffmpeg: Path, path: Path) -> perfiles.Revision:

@@ -2,9 +2,15 @@
 # Uso: en GitHub -> pestaña Actions -> "Compilar para Windows" -> Run workflow.
 # Al terminar, el .exe aparece como "Artifacts" al final de la ejecución.
 name: Compilar para Windows
+run-name: ${{ inputs.titulo || github.event.head_commit.message || 'Compilar para Windows' }}
 
 on:
   workflow_dispatch:
+    inputs:
+      titulo:
+        description: "Título de esta ejecución (por ejemplo: Nueva actualización)"
+        required: false
+        default: "Compilar para Windows"
   push:
     tags: ["v*"]
 
