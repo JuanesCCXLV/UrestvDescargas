@@ -23,6 +23,25 @@ negras si el original no es 16:9. Se puede cambiar en **Formato…** (ver más a
 Opciones: **Solo audio MP3** (con título y artista en las etiquetas), **Volver a descargar
 aunque ya exista** y **Género (para el registro)**, que se le pone a todo el pack.
 
+## Listas de trabajo con casillas (versión 1.5)
+
+Se puede pegar o abrir la lista tal como la llenan a mano, por ejemplo:
+
+```
+=== VALLENATO (17) ===
+001. [ ] Diomedes Díaz - Amarte Más No Pude  ->  Video oficial
+002. [X] Alzate - Me Dedico a Beber  ->  Sale la letra en el video
+003. [?] Giovanny Ayala - Piensa en Mí  ->  Hay videoclip, pero no lo vi en un canal oficial
+```
+
+- **[ ]** se busca y se baja · **[X]** se salta (no se baja) · **[?]** se busca pero queda en
+  ⚠ Revisar para elegir el video a mano.
+- Se quitan solos el número, la casilla y la nota después de `->`.
+- Las secciones `=== VALLENATO (17) ===` se guardan como **género** en el registro (si no
+  escribes otro en «Género»).
+- Los títulos e instrucciones sin casilla se ignoran. Las listas simples
+  (`Artista - Canción`, una por línea) siguen funcionando igual.
+
 ## Bloqueos de YouTube y discos que se desconectan (versión 1.4)
 
 - **«YouTube frenó las descargas…»** (antes salía, mal traducido, como «YouTube pide iniciar

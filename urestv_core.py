@@ -33,7 +33,7 @@ from typing import Callable, Optional
 import urestv_perfiles as perfiles
 
 APP_NAME = "Urestv Descargas"
-APP_VERSION = "1.4"
+APP_VERSION = "1.5"
 IS_WIN = os.name == "nt"
 EXE = ".exe" if IS_WIN else ""
 
@@ -309,6 +309,8 @@ class Song:
     progress: float = 0.0
     output: Optional[Path] = None
     error: str = ""
+    pedir_revision: bool = False      # marcada [?] en la lista: siempre se revisa a mano
+    genero: str = ""                  # sección de la lista (=== VALLENATO ===), para el registro
 
     @property
     def key(self) -> str:
@@ -336,12 +338,14 @@ def song_to_dict(s: Song) -> dict:
                        for c in s.candidates],
         "chosen": s.chosen, "needs_review": s.needs_review, "status": s.status,
         "output": str(s.output) if s.output else "", "error": s.error,
+        "pedir_revision": s.pedir_revision, "genero": s.genero,
     }
 
 
 def song_from_dict(d: dict) -> Song:
     s = Song(query=d.get("query", ""), artist=d.get("artist", ""), title=d.get("title", ""),
-             forced_url=d.get("forced_url") or None)
+             forced_url=d.get("forced_url") or None,
+             pedir_revision=bool(d.get("pedir_revision")), genero=d.get("genero", ""))
     for c in d.get("candidates") or []:
         s.candidates.append(Candidate(
             id=c.get("id", ""), title=c.get("title", ""), channel=c.get("channel", ""),
@@ -427,33 +431,88 @@ def clean_tmp(base: Path) -> None:
 _URL_RE = re.compile(r"https?://\S+")
 
 
+# Formato de lista "de trabajo", por ejemplo:
+#   === VALLENATO (17) ===
+#   001. [ ] Diomedes Díaz - Amarte Más No Pude  ->  Video oficial
+#   002. [X] Alzate - Me Dedico a Beber  ->  Sale la letra en el video
+#   003. [?] Giovanny Ayala - Piensa en Mí  ->  Hay videoclip, pero ...
+# [ ] = bajar · [X] = no bajar · [?] = bajar, pero revisar a mano el video elegido.
+_SECCION_RE = re.compile(r"^=+\s*(.*?)\s*=+$")
+_ITEM_RE = re.compile(r"^(?:\d+\s*[.)\-:]\s*)?\[\s*([xX?✓✔✗✘]?)\s*\]\s*(.+)$")
+_NUM_RE = re.compile(r"^\d+\s*[.)]\s+(.+)$")
+_NOTA_RE = re.compile(r"\s*(?:->|→|=>)\s.*$|\s*(?:->|→|=>)\s*$")
+
+
+def _limpiar_seccion(t: str) -> str:
+    return re.sub(r"\s*\(\d+\)\s*$", "", t).strip().title()
+
+
 def parse_list(text: str) -> tuple[list[Song], list[str]]:
-    """Lee la lista pegada/abierta. Devuelve (canciones, avisos)."""
+    """Lee la lista pegada/abierta. Devuelve (canciones, avisos).
+
+    Acepta una canción por línea ("Artista - Canción", opcionalmente con un enlace)
+    y también listas de trabajo numeradas con casillas [ ] / [X] / [?], secciones
+    "=== GÉNERO ===" y notas después de "->"."""
     songs: list[Song] = []
     warnings: list[str] = []
     seen: dict[str, int] = {}
-    for n, raw in enumerate(text.replace("\ufeff", "").splitlines(), 1):
+    lines = text.replace("\ufeff", "").splitlines()
+    # Si la lista trae casillas [ ], solo cuentan esas líneas (los títulos e instrucciones se ignoran).
+    con_casillas = sum(1 for l in lines if _ITEM_RE.match(l.strip())) >= 2
+    seccion = ""
+    saltadas_x: list[str] = []
+    ignoradas = 0
+    for n, raw in enumerate(lines, 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        url = None
-        m = _URL_RE.search(line)
+        m = _SECCION_RE.match(line)
         if m:
-            url = m.group(0)
-            line = (line[:m.start()] + line[m.end():]).strip(" |;\t")
+            seccion = _limpiar_seccion(m.group(1))
+            continue
+        marca = ""
+        mi = _ITEM_RE.match(line)
+        if mi:
+            marca, line = mi.group(1).upper(), mi.group(2).strip()
+        elif con_casillas:
+            ignoradas += 1
+            continue
+        else:
+            mn = _NUM_RE.match(line)
+            if mn:
+                line = mn.group(1).strip()
+        url = None
+        mu = _URL_RE.search(line)
+        if mu:
+            url = mu.group(0)
+            line = (line[:mu.start()] + line[mu.end():]).strip(" |;\t")
+        line = _NOTA_RE.sub("", line).strip()
         if not line:
             line = url or ""
+        if not line:
+            continue
         line = re.sub(r"\s+", " ", line)
+        if marca in ("X", "✗", "✘"):
+            saltadas_x.append(line)
+            continue
         if " - " in line:
             artist, title = [p.strip() for p in line.split(" - ", 1)]
         else:
             artist, title = "", line
-        song = Song(query=line, artist=artist, title=title, forced_url=url)
+        song = Song(query=line, artist=artist, title=title, forced_url=url,
+                    pedir_revision=(marca == "?"), genero=seccion)
         if song.key in seen:
             warnings.append(f"Línea {n} repetida en la lista, se ignora: {line}")
             continue
         seen[song.key] = n
         songs.append(song)
+    if saltadas_x:
+        warnings.append(f"Se saltaron {len(saltadas_x)} canciones marcadas [X] (no se bajan).")
+    if ignoradas:
+        warnings.append(f"Se ignoraron {ignoradas} líneas de texto sin casilla [ ] (títulos, instrucciones…).")
+    n_rev = sum(1 for x in songs if x.pedir_revision)
+    if n_rev:
+        warnings.append(f"{n_rev} canciones marcadas [?]: quedarán en ⚠ Revisar para que elijas el video a mano.")
     return songs, warnings
 
 
@@ -596,7 +655,9 @@ def search_candidates(ytdlp: Path, song: Song, n: int = 6, suffix: str = " Video
     cands = [cands[i] for i in order]
     oks = [oks[i] for i in order]
     song.candidates, song.chosen = cands, 0
-    song.needs_review = not oks[0]
+    song.needs_review = (not oks[0]) or song.pedir_revision
+    if song.pedir_revision:
+        cands[0].notes.insert(0, "marcada [?] en la lista")
 
 
 def _first_json(text: str) -> dict:

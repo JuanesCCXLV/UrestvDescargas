@@ -900,7 +900,7 @@ class App:
     def _anotar(self, s: core.Song, pack: str, fmt: str, genero: str) -> None:
         """Deja la canción en el registro (lo llama el hilo de descarga)."""
         try:
-            self.reg.registrar_descarga(s, pack, fmt, genero)
+            self.reg.registrar_descarga(s, pack, fmt, genero or s.genero)
             self.reg_cache.pop(s.key, None)
         except Exception as e:
             self.q.put(("log", f"No pude anotar en el registro «{s.query}»: {e}"))
